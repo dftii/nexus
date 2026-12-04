@@ -30,6 +30,6 @@ export function createTestPrisma(): PrismaClient {
 /** Empty every table (FK-safe order via CASCADE). */
 export async function resetTestDatabase(db: PrismaClient): Promise<void> {
   await db.$executeRawUnsafe(
-    `TRUNCATE "message_events", "community_daily_activity", "channel_daily_activity", "discord_channels", "community_memberships", "sessions", "accounts", "communities", "users" CASCADE`,
+    `TRUNCATE "automation_executions", "automation_rules", "message_events", "community_daily_activity", "channel_daily_activity", "discord_channels", "community_memberships", "sessions", "accounts", "communities", "users" CASCADE`,
   );
 }

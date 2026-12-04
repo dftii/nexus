@@ -9,8 +9,9 @@ Discord bot process that share the same database.
 src/
   app/            Routes only (thin). Pages, layouts, route handlers.
     (app)/        Route group with the app shell layout
-      (protected)/  Signed-in pages: / (Overview), /analytics, /onboarding,
-                    and the placeholder pages for sections that are not built
+      (protected)/  Signed-in pages: / (Overview), /analytics, /automations
+                    (+ new, [id]/edit), /onboarding, and the placeholder pages
+                    for sections that are not built
       demo/         Public demo dashboard (sample data)
     login/        Public sign-in page
     api/auth/     Auth.js route handlers
@@ -29,6 +30,8 @@ src/
   server/communities/  Tenant-isolated community reads, selection, active cookie.
   server/activity/     Read side of the bot's data: the hybrid message queries,
                        the Overview and Analytics loaders. server-only.
+  server/automations/  Rule and execution reads and writes for /automations:
+                       access (OWNER/ADMIN), queries, mutations. server-only.
   config/         Static app config (site name, nav, ...)
   generated/      Prisma client output. Gitignored; created by `prisma generate`.
   bot/            Discord bot process (own entrypoint, not part of Next.js)
@@ -62,6 +65,7 @@ Browser -> Next.js route (src/app) -> [feature code] -> server/* -> getDb() -> P
 Discord Gateway -> bot handlers -> bot services -> batch writer -> PostgreSQL
                                        \-> heartbeat / installation -> communities
                                        \-> aggregation / retention (every 15 min)
+                                       \-> automation evaluator (every 60 s) -> Discord (channel.send)
 ```
 
 Signed-in pages read the session, memberships and (onboarding only) Discord. The
@@ -198,7 +202,7 @@ a round trip per request, and a cookie-presence check would only be UX.
 
 - Public: `/login`, `/demo`, `/api/health`, `/api/ready`, `/api/auth/*`.
 - Protected: everything in `src/app/(app)/(protected)/` (`/`, `/analytics`,
-  `/onboarding`, the four coming-soon pages). The group layout calls `requireUser()` as a first gate,
+  `/automations`, `/onboarding`, the three coming-soon pages). The group layout calls `requireUser()` as a first gate,
   but layouts are not re-rendered on client navigation, so **every protected page
   and every server action calls `requireUser()` itself**. When auth is not
   configured, `requireUser()` redirects to `/login?error=Configuration` (fail
@@ -246,6 +250,11 @@ bot maintenance (Phase 4, every 15 min, see "Analytics pipeline")
                  -> retention (verified) -> deletes old raw rows
   Guilds cache   -> channel sync -> discord_channels (labels)
   -> src/server/activity (hybrid reads) -> /analytics and Overview
+
+bot automations (Phase 5, every 60 s, see "Automation engine")
+  automation_rules + message_events (today) -> evaluator -> automation_executions
+                                            -> Gateway client -> channel.send
+  /automations (src/server/automations) edits rules, reads executions
 ```
 
 Metadata only: message id, guild id, channel id, author id and timestamp are
@@ -351,12 +360,94 @@ UTC (the Docker default); the bot casts ISO strings to `timestamp` explicitly.
 `MessageActivityChart` is shared with the demo through `dataKey` / `color` props;
 `/demo` still renders only synthetic data.
 
+### Automation engine
+
+Phase 5 (ADR-039 to ADR-044). Rules are rows written by the web and executed by the
+bot; the two processes meet only in the database, as before. The bot is the only
+process that talks to Discord to send.
+
+```mermaid
+flowchart LR
+  UI["/automations (OWNER, ADMIN)"] -->|create, edit, pause, delete| R[(automation_rules)]
+  UI -->|mark as sent, allow retry| E[(automation_executions)]
+  R --> EV[evaluator, every 60 s]
+  M[(message_events, today UTC)] -->|count| EV
+  EV -->|"claim: INSERT ... ON CONFLICT (idempotency_key)"| E
+  EV -->|pre-checks: Gateway cache only| C[Gateway cache]
+  EV -->|"channel.send, no mentions, REST retries 0"| D[Discord]
+  D -->|message id or error| EV
+  EV -->|SUCCEEDED, FAILED, UNCERTAIN| E
+  E --> UI
+```
+
+| Module                                        | Responsibility                                                                                                                |
+| --------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| `lib/automations.ts`                          | Zod schemas, limits, `executionKey`, `MAX_SEND_ATTEMPTS`, error codes and their fixed texts. Shared by web and bot; pure.     |
+| `bot/services/automation-evaluator.ts`        | Scheduler (60 s, single-flight, catch-up, awaited stop) and the per-rule flow; `decideExecution` is pure. Ports are injected. |
+| `bot/services/automation-repository.ts`       | The only SQL: claim (`ON CONFLICT DO NOTHING`), conditional transitions, the message count. Stores no message text.           |
+| `bot/handlers/automation-discord.ts`          | discord.js adapters: `createDiscordSender` (send + `classifySendError`), `createChannelAccess` (cache checks), `botCanSend`.  |
+| `server/automations/*`                        | `access.ts` (OWNER/ADMIN), `queries.ts` (scoped reads, history of 50), `mutations.ts` (save, pause, delete, resolve).         |
+| `features/automations`, `app/.../automations` | Page gate, rule list and form, execution history with status badges, resolve controls, info and permission panels.            |
+
+Execution flow for one rule and one UTC day: parse the saved config with the shared
+schemas (invalid: skip, `automation_rule_invalid`) -> `decideExecution` on today's
+execution -> if none, count the recorded messages in `[00:00Z, 00:00Z + 1 day)`
+(optional channel filter) and, at the threshold, **claim** the day -> pre-checks
+(channel row of this community and not deleted; guild, channel, type and the bot's
+View Channel + Send Messages from the Gateway cache) -> `PENDING -> RUNNING` only
+while the rule is still enabled -> `channel.send` with `allowedMentions: { parse:
+[] }` -> record `SUCCEEDED`, `FAILED` or `UNCERTAIN`.
+
+State machine (one row per rule and UTC day, key `<ruleId>:<YYYY-MM-DD>`):
+
+| From                        | To                   | When                                                                          |
+| --------------------------- | -------------------- | ----------------------------------------------------------------------------- |
+| (none)                      | `PENDING`            | threshold reached; the insert wins the unique key                             |
+| `PENDING`                   | `RUNNING`            | rule still enabled; `attempts + 1`; the channel is the rule's current one     |
+| `PENDING`                   | `FAILED`             | pre-send check failed (counts as an attempt) or rule paused (`RULE_DISABLED`) |
+| `PENDING` (untouched 5 min) | `PENDING`            | a crash before sending: resumed by the next pass                              |
+| `RUNNING`                   | `SUCCEEDED`          | Discord returned the message id                                               |
+| `RUNNING`                   | `FAILED`             | Discord answered with a 4xx (429 is retryable)                                |
+| `RUNNING`                   | `UNCERTAIN`          | 5xx, timeout or network error (`SEND_UNCONFIRMED`)                            |
+| `RUNNING` (untouched 5 min) | `UNCERTAIN`          | a crash mid-send (`INTERRUPTED`)                                              |
+| `FAILED` (retryable, < 3)   | `PENDING`            | a later pass, same UTC day                                                    |
+| `UNCERTAIN`                 | `SUCCEEDED`          | an admin marks it as sent                                                     |
+| `UNCERTAIN`                 | `FAILED` (retryable) | an admin allows a retry: same UTC day and fewer than 3 attempts only          |
+
+Every arrow is one conditional statement (`WHERE id = ... AND status = ...`), so
+overlapping passes, two bot processes or a restart cannot both win. `UNCERTAIN` is
+never resent automatically.
+
+Error classification (`classifySendError`) and the cache-only pre-checks are
+tabulated in ADR-041. The bot client sets `rest.retries: 0` (a REST retry of
+`send` could post twice) and `rest.rejectOnRateLimit: ["/channels/"]` (a 429
+surfaces as a retryable `RATE_LIMITED` instead of sleeping inside the pass).
+
+Web rules: the community comes only from `getActiveCommunity`; OWNER and ADMIN
+only; every read and write is scoped by `{ id, communityId }`; channel ids are
+accepted only if they are non-deleted `discord_channels` of the active community
+(action channel type 0 or 5); the name is unique per community; at most 25 rules
+(count-then-create: it may overshoot by one or two under a race, a documented
+shortcut). The stored `error_message` is never shown; the text comes from the error
+code. `discord_channels.bot_can_send` (computed on channel sync, re-synced on role
+and own-member updates and every 15 minutes) only feeds a hint in the editor; the
+bot re-checks before every send. Rules fire only for communities in the bot's
+allowlisted cache.
+
+Limits: only recorded messages count; `guild.members.me` must be cached under the
+`Guilds` intent (not yet verified live); role-update bursts re-sync once each; the
+25-rule race; and if the result cannot be recorded after a successful send, the
+execution becomes `UNCERTAIN` after 5 minutes and the message id is lost.
+
 ### Invite link
 
 `buildBotInviteUrl` (`src/lib/discord-invite.ts`) builds the authorize URL on the
 server from the public OAuth Client ID (`AUTH_DISCORD_ID`) and the community's
-guild id, with `scope=bot` and `permissions=1024` (View Channels). It is rendered
-as a plain link; installation is confirmed only by the bot itself (ADR-029).
+guild id, with `scope=bot` and `permissions=3072` (View Channels 1024 + Send
+Messages 2048; 1024 only until Phase 4). It is rendered as a plain link;
+installation is confirmed only by the bot itself (ADR-029, ADR-043). Servers that
+already have the bot do not gain Send Messages from the changed link: they must
+re-authorize or give the role the permission.
 
 ## Why no monorepo
 

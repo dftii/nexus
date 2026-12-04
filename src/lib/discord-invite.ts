@@ -5,12 +5,15 @@
  */
 
 /**
- * Permission bit requested for the bot: `VIEW_CHANNEL` (1 << 10 = 1024), so the
- * Gateway delivers message events for the channels it can see. Nothing else:
- * no Send Messages, no Manage *, no Administrator, and the invite does not ask
- * for the `applications.commands` scope.
+ * Permission bits requested for the bot: `VIEW_CHANNEL` (1 << 10 = 1024), so
+ * the Gateway delivers message events for the channels it can see, plus
+ * `SEND_MESSAGES` (1 << 11 = 2048), which Phase 5 automations need to post
+ * their fixed message. Nothing else: no Manage *, no Administrator, no
+ * mentions of @everyone, and the invite does not ask for the
+ * `applications.commands` scope. Changing this URL does not change servers the
+ * bot is already in: those must re-authorize or grant the role the permission.
  */
-export const BOT_INVITE_PERMISSIONS = 1024;
+export const BOT_INVITE_PERMISSIONS = 3072;
 
 const AUTHORIZE_URL = "https://discord.com/oauth2/authorize";
 

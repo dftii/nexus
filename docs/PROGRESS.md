@@ -1,6 +1,6 @@
 # Progress
 
-Last updated: 2026-10-28 (Phase 4: daily aggregation, raw-event retention, `/analytics`).
+Last updated: 2026-10-31 (Phase 5: automation engine MVP, `/automations`).
 
 Legend used below: **verified** = a real command or a real run observed the
 behaviour; **mocked** = covered by automated tests that replace Discord (and
@@ -244,6 +244,135 @@ Still **PENDING** (agents never start the bot or post in Discord):
 - Channel names exist only for channels the bot has seen in the Gateway cache;
   others show their id.
 
+## Phase 5
+
+Automation engine MVP: rules (recorded-message threshold per UTC day -> fixed
+message in a channel), the bot evaluator, `/automations` and the Send Messages
+permission. Entries marked **PENDING** have not been run or recorded yet; they are
+filled in from real output, never assumed.
+
+### Verified (a real command or run observed it)
+
+| Item                                                                                                                 | How                                                                                                                                                                                                                                  |
+| -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Migration `20261031000000_automations` applies (additive); schema valid; client generates; no drift                  | 2026-10-31: applied with `npm run db:deploy` to the dev DB and to `nexus_test`; `prisma migrate diff` shows no drift; `prisma validate` OK                                                                                           |
+| Lint, typecheck, format, `npm test` (integration suites skipped) and production build pass                           | 2026-10-31: lint, typecheck, `npm test` (647 passed, 78 skipped, 2 runs) and `npm run build` pass; Prettier passes on the changed files (repo-wide `format:check` still fails on this Windows checkout because of CRLF, see Phase 4) |
+| Integration tests pass against a real PostgreSQL (`automation-evaluator.int.test.ts`, `automations-web.int.test.ts`) | 2026-10-31: `npm run test:db`, 6 files, 78 passed on `nexus_test` (all integration suites, Phases 4 and 5)                                                                                                                           |
+
+`nexus_test` is set up as in Phase 4; apply the new migration to it before
+`npm run test:db`.
+
+### Mocked (automated tests with fakes)
+
+- Pure rule definitions (`src/lib/automations.ts`): the Zod schemas (threshold
+  bounds, channel ids as snowflakes, text 1-2000 characters trimmed, name length),
+  `executionKey` as `<ruleId>:<YYYY-MM-DD>` in UTC, the error codes.
+- Invite URL: `permissions=3072` (View Channels + Send Messages), no secret.
+- Evaluator (`tests/bot/automation-evaluator.test.ts`, fake repository, fake
+  sender, fake clock): the threshold and the optional channel filter, one claim per
+  rule and day (a lost claim sends nothing), `decideExecution` for every status
+  (stale `PENDING` resumed, stale `RUNNING` to `UNCERTAIN` / `INTERRUPTED`, a
+  fresh one left alone, `UNCERTAIN` never retried, retryable `FAILED` below 3
+  attempts), the Gateway check result used as is, a rule paused after the claim
+  (`RULE_DISABLED`), `UNCERTAIN` also when the sender throws, one failing rule not
+  stopping the others, a failing rule listing recovering on the next pass, only
+  cached communities, single-flight, catch-up at start then every interval,
+  `stop` awaiting the pass in flight and giving up after its timeout, logs
+  without message text.
+- Discord adapters (`tests/bot/automation-discord.test.ts`): `classifySendError`
+  for a 429 and `RateLimitError`, permission, not-found, other 4xx, 5xx and
+  network errors; the send suppresses every mention and returns the message id;
+  the cache-only checks (guild unavailable, channel missing, other guild or DM,
+  non-sendable type, missing View Channel / Send Messages); `botCanSend`
+  (true/false/null); `botCanSend` carried by the channel directory; resync on role
+  updates and on the bot's own member.
+- Bot client: `rest.retries: 0` and intents still exactly `Guilds` +
+  `GuildMessages`. `rejectOnRateLimit` is set in `createBotClient` but no test
+  asserts it.
+- Web: `saveRule` / `setRuleEnabled` / `deleteRule` / `resolveExecution` (OWNER
+  and ADMIN only, scoped by `{ id, communityId }`, channel ids validated against
+  the active community's `discord_channels`, unique name, 25-rule cap, resolve
+  rules by UTC day and attempts), queries, the form, the history (status badges,
+  text from the error code, no stored `errorMessage`), the page states (not
+  allowed, bot not installed, no channels, empty, error), the permissions panel,
+  the sidebar and nav config (`/automations` is `available`), the header title for
+  nested pages.
+
+Integration tests for the SQL itself (`tests/integration/`): the message count
+window at the UTC boundary and the channel filter, one send per rule per day and
+two evaluators in parallel sending once, the retry bound, failures before sending
+using up tries, `UNCERTAIN` never resent, stale `RUNNING` / `PENDING` handling,
+a rule disabled before or between claim and send, an invalid saved config skipped,
+tenant isolation (other communities' messages, channels and rules), deleted and
+unsynced channels, a database error not crashing the evaluator, `bot_can_send`
+stored on sync; in the web mutations the validated JSON, channel rejection, the
+unique name (also two simultaneous submits), the 25-rule limit, updates and
+deletes scoped to the community, and two simultaneous decisions on an `UNCERTAIN`
+execution with exactly one winner. They ran and
+passed on 2026-10-31 (see above).
+
+### Verified live against Discord (CAPTURAS, `npm run bot:start` started by the developer)
+
+All **PENDING**: agents never start the bot or post in Discord. The procedure is
+the manual test plan in [src/bot/README.md](../src/bot/README.md#automations-phase-5).
+
+- PENDING: migration applied to the dev database; `npm run dev` and the bot
+  restarted afterwards.
+- PENDING: the bot re-authorized with Send Messages (invite link, or the role
+  permission) and the permissions Discord lists are only View Channels and Send
+  Messages.
+- PENDING: a rule with threshold 1-3 and a target channel created in `/automations`.
+- PENDING: after that many messages, within 60 s a message appears in the target
+  channel, `automation_executed` logs `SUCCEEDED` and the history shows `SUCCEEDED`
+  with the Discord message id.
+- PENDING: the message appears only in the selected channel and pings nobody
+  (also with `@everyone` / a role mention in the text).
+- PENDING: a paused rule posts nothing.
+- PENDING: more messages the same UTC day do not produce a second post.
+- PENDING: Send Messages denied by a channel override gives `FAILED`
+  `MISSING_PERMISSIONS` in the history and nothing is posted.
+- PENDING: the bot logs of the whole run contain no message text, author ids or
+  tokens.
+- PENDING: `guild.members.me` is in the cache with the `Guilds` intent, and
+  `bot_can_send` is filled in `discord_channels`.
+
+### Not verified
+
+- Everything under "Verified live" above.
+- `UNCERTAIN` paths with real Discord (timeouts, 5xx, a crash mid-send): they
+  cannot be provoked on demand and are covered by mocked tests only.
+- A real 429 on a channel route: `rejectOnRateLimit` is not asserted by any test,
+  and the classification is tested only with fake errors.
+- Two bot processes evaluating at once (the unique key is tested with concurrent
+  claims on one database, not with two real processes).
+- `/automations` at mobile width and with a screen reader; no axe or Lighthouse
+  audit.
+- Behaviour with a very large number of rules or communities: no volume or
+  performance measurement.
+
+### Known gaps and follow-ups
+
+- Only recorded messages count towards a threshold: a bot that was offline or not
+  installed counts nothing, and there is no history from before installation.
+- Rules fire only while the bot is running; no catch-up for a day when it was off
+  (the count restarts at 00:00 UTC).
+- One trigger (message threshold, UTC day) and one action (a fixed text, no
+  templates, no mentions). No dry-run, no other triggers (joins, keywords,
+  inactivity) or actions (roles); those need further intents or permissions.
+- Editing a rule does not reset today's execution.
+- Servers that installed the bot before Phase 5 must re-authorize it, or grant the
+  NEXUS role Send Messages, before automations can post; a channel override can
+  still deny it.
+- If recording the result fails after a successful send, the execution turns
+  `UNCERTAIN` after 5 minutes and the Discord message id is lost.
+- Role-update bursts trigger one channel resync each (no debounce).
+- The 25-rule cap is count-then-create and may be overshot by one or two under a
+  race.
+- `guild.members.me` must be cached (Guilds intent); untested live.
+- Discord tokens are still stored in plain text in `accounts`; encrypting them at
+  rest is still deferred.
+- Periodic permission re-verification of memberships is still not done.
+
 ## Not implemented yet (by design)
 
-Joins / leaves / voice / reactions (and the member growth, churn and cohort analytics that need them), automations, moderation, XP. See [PROJECT_PLAN.md](PROJECT_PLAN.md).
+Joins / leaves / voice / reactions (and the member growth, churn and cohort analytics that need them), further automation triggers and actions beyond the Phase 5 MVP (member joined, keywords, inactivity, role assignment, templates, dry-run), moderation, XP. See [PROJECT_PLAN.md](PROJECT_PLAN.md).

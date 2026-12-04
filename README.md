@@ -4,21 +4,22 @@ NEXUS is a community management and analytics platform for Discord servers:
 insights about growth and engagement, automations, and moderation tooling in
 one dashboard.
 
-> **Status: Phase 4 - Analytics from real events (implemented, live check
-> pending).** You can sign in with Discord, select a server you manage, invite
-> the NEXUS bot to it and run the bot as a second process. The Overview shows the
-> bot status (not installed / offline / online) and **real** message metrics, and
-> `/analytics` shows daily messages and active authors, a channel table and an
-> hour x weekday heatmap for 7, 30 or 90 days. Everything is built only from
-> message metadata the bot stores; message text is never read. The bot rolls the
-> events up into daily totals and deletes raw events past the retention window
-> only after those totals are verified. The public **demo** at `/demo` is the
-> only dashboard with generated sample data and says so. Phase 5 (automations) is
-> next. See [docs/PROJECT_PLAN.md](docs/PROJECT_PLAN.md) and
+> **Status: Phase 5 - Automations MVP (implemented, live check pending).** You
+> can sign in with Discord, select a server you manage, invite the NEXUS bot to
+> it and run the bot as a second process. The Overview shows the bot status (not
+> installed / offline / online) and **real** message metrics, and `/analytics`
+> shows daily messages and active authors, a channel table and an hour x weekday
+> heatmap for 7, 30 or 90 days. New in Phase 5: `/automations` lets an owner or
+> administrator create rules of the form "when the recorded messages of the UTC
+> day reach N, post this fixed text in this channel", and the bot evaluates them
+> every minute. Everything is built only from message metadata the bot stores;
+> message text is never read. The public **demo** at `/demo` is the only
+> dashboard with generated sample data and says so. See
+> [docs/PROJECT_PLAN.md](docs/PROJECT_PLAN.md) and
 > [docs/PROGRESS.md](docs/PROGRESS.md) for exactly what has and has not been
-> verified: agents never start the live bot, so the aggregation, retention and
-> analytics page against a real server still need the manual check described in
-> the [bot README](src/bot/README.md#analytics-maintenance-phase-4).
+> verified: agents never start the live bot, so the automations (a real post in a
+> real server) and the Phase 4 aggregation against a real server still need the
+> manual checks in the [bot README](src/bot/README.md#automations-phase-5).
 
 ## Stack
 
@@ -141,7 +142,8 @@ Local setup uses two terminals:
    `DISCORD_GUILD_ALLOWLIST` (the ids of the servers it may process).
 
 On the Overview of a server, **Invite bot** opens Discord's authorize page with
-one permission, View Channels, and the server pre-selected. The page then shows
+two permissions, View Channels and Send Messages (only used by automations), and
+the server pre-selected. The page then shows
 the real state: _not installed_, _installed · offline_ or _online_ (a heartbeat
 within the last 3 minutes), plus message counts and recent activity. The bot
 stores only message id, channel id, author id and timestamp; see
@@ -176,14 +178,61 @@ messages may mean the bot was offline. Decisions: ADR-032 to ADR-038 in
 [docs/DECISIONS.md](docs/DECISIONS.md#adr-032); bot details in
 [src/bot/README.md](src/bot/README.md#analytics-maintenance-phase-4).
 
+## Automations
+
+Phase 5 is a small rule engine. A rule has one **trigger** and one **action**:
+
+- **Trigger, message threshold:** the messages NEXUS has _recorded_ in the current
+  UTC day (`[00:00Z, next 00:00Z)`), in one channel or in the whole server, reach a
+  number from 1 to 100000. Only recorded messages count: those the bot saw while it
+  was running and could see the channel. It is not every message ever sent in
+  Discord, and message text is never read.
+- **Action, send a message:** the bot posts a fixed text (at most 2000
+  characters, no templates) in a text or announcement channel of the same server.
+  The message never pings anyone: user, role, `@everyone` and `@here` mentions are
+  disabled.
+
+A rule fires **at most once per UTC day**, also with several evaluators: the
+execution key `<ruleId>:<YYYY-MM-DD>` is unique in PostgreSQL. Editing a rule does
+not make it fire again the same day. The bot process (nothing else) evaluates all
+enabled rules of its allowlisted servers once at start and then every 60 seconds,
+and posts through the Discord Gateway client; the web only edits rules and reads
+the history.
+
+`/automations` is for owners and administrators of the selected server. It shows
+how rules work, the bot permissions, the rule list (pause, edit, delete with a
+second confirmation) and the latest 50 executions with their status:
+
+| Status      | Meaning                                                                                                      |
+| ----------- | ------------------------------------------------------------------------------------------------------------ |
+| `PENDING`   | Claimed for today, not sent yet.                                                                             |
+| `RUNNING`   | The send is in flight.                                                                                       |
+| `SUCCEEDED` | Discord confirmed the message.                                                                               |
+| `FAILED`    | Definitely not posted (for example missing permission). Some failures are retried, at most 3 attempts a day. |
+| `UNCERTAIN` | Discord did not confirm (timeout, 5xx, bot stopped mid-send). Never resent automatically: an admin decides.  |
+
+For an `UNCERTAIN` execution the administrator can **mark it as sent** or, only on
+the same UTC day, **allow a retry**. On a past day only the resolution is recorded.
+
+**Bot permission.** The invite link now asks for View Channels and Send Messages
+(`permissions=3072`) and nothing else. Servers where the bot was already installed
+do **not** gain the permission because the link changed: open the invite link
+again and authorize it, or give the NEXUS bot role Send Messages in Server
+Settings. A channel permission override can still deny it; the execution then
+fails with `MISSING_PERMISSIONS` and the history says so. Decisions: ADR-039 to
+ADR-044 in [docs/DECISIONS.md](docs/DECISIONS.md#adr-039); bot details and the
+manual test plan in [src/bot/README.md](src/bot/README.md#automations-phase-5).
+
 ## Database
 
 PostgreSQL runs through `docker-compose.yml` (`postgres:17-alpine`, named
 volume, healthcheck). Models: `User`, `Account` and `Session` (Auth.js),
-`Community` and `CommunityMembership`, `MessageEvent` (bot activity) and the
+`Community` and `CommunityMembership`, `MessageEvent` (bot activity), the
 Phase 4 tables `CommunityDailyActivity`, `ChannelDailyActivity` and
-`DiscordChannel`; see [docs/DECISIONS.md](docs/DECISIONS.md#adr-018) and
-[ADR-032](docs/DECISIONS.md#adr-032) for the schema decisions.
+`DiscordChannel`, and the Phase 5 tables `AutomationRule` and
+`AutomationExecution`; see [docs/DECISIONS.md](docs/DECISIONS.md#adr-018),
+[ADR-032](docs/DECISIONS.md#adr-032) and [ADR-039](docs/DECISIONS.md#adr-039) for
+the schema decisions.
 
 ```bash
 npm run db:up                 # start PostgreSQL
@@ -191,23 +240,25 @@ npm run db:deploy             # apply committed migrations (safe: never resets)
 npx prisma migrate status     # "Database schema is up to date!" when in sync
 ```
 
-There are four migrations: `20261028000000_init`, `20261028120000_auth`,
-`20261029000000_bot_activity` and `20261030000000_analytics` (all additive). Use
-`db:deploy` to apply them. `db:migrate` (`prisma migrate dev`)
+There are five migrations: `20261028000000_init`, `20261028120000_auth`,
+`20261029000000_bot_activity`, `20261030000000_analytics` and
+`20261031000000_automations` (all additive). Use `db:deploy` to apply them. `db:migrate` (`prisma migrate dev`)
 is for creating a new migration while developing and may offer to reset a
 database that has drifted: read its prompt before answering.
 
 ## Routes
 
-| Route                                                      | Access    | What it is                                                                             |
-| ---------------------------------------------------------- | --------- | -------------------------------------------------------------------------------------- |
-| `/login`                                                   | Public    | Sign in with Discord; explains the scopes; link to the demo.                           |
-| `/demo`                                                    | Public    | The sample-data dashboard (labelled "Demo data").                                      |
-| `/api/health`, `/api/ready`, `/api/auth/*`                 | Public    | Liveness, readiness, Auth.js endpoints.                                                |
-| `/`                                                        | Signed in | Bot status and real activity of your selected server (or a redirect to `/onboarding`). |
-| `/onboarding`                                              | Signed in | Pick the server to manage.                                                             |
-| `/analytics`                                               | Signed in | Real analytics of your selected server; `?range=7`, `30` or `90`.                      |
-| `/automations`, `/moderation`, `/leaderboard`, `/settings` | Signed in | "Coming soon" pages naming the phase that delivers them.                               |
+| Route                                        | Access    | What it is                                                                             |
+| -------------------------------------------- | --------- | -------------------------------------------------------------------------------------- |
+| `/login`                                     | Public    | Sign in with Discord; explains the scopes; link to the demo.                           |
+| `/demo`                                      | Public    | The sample-data dashboard (labelled "Demo data").                                      |
+| `/api/health`, `/api/ready`, `/api/auth/*`   | Public    | Liveness, readiness, Auth.js endpoints.                                                |
+| `/`                                          | Signed in | Bot status and real activity of your selected server (or a redirect to `/onboarding`). |
+| `/onboarding`                                | Signed in | Pick the server to manage.                                                             |
+| `/analytics`                                 | Signed in | Real analytics of your selected server; `?range=7`, `30` or `90`.                      |
+| `/automations`                               | Signed in | Rules, editor and execution history; owners and administrators only.                   |
+| `/automations/new`, `/automations/[id]/edit` | Signed in | Create or edit a rule (same access).                                                   |
+| `/moderation`, `/leaderboard`, `/settings`   | Signed in | "Coming soon" pages naming the phase that delivers them.                               |
 
 Authorization is always checked on the server (`requireUser()` in each page and
 action); see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#authentication-and-authorization).
@@ -227,7 +278,8 @@ network. Component tests use jsdom and Testing Library; a test file opts in with
 `// @vitest-environment jsdom` on its first line (the default environment is
 Node).
 
-The SQL (aggregation, retention, the raw queries, channel upserts) is also tested
+The SQL (aggregation, retention, the raw queries, channel upserts, the automation
+claim and state transitions and the rule/execution mutations) is also tested
 against a real PostgreSQL. `npm run test:db` runs `tests/integration/*.int.test.ts`
 against a disposable database `nexus_test`, never the dev database (its name
 replaces the one in `DATABASE_URL`, or set `TEST_DATABASE_URL`). Create it once
@@ -261,8 +313,8 @@ avatar, chart, dropdown-menu. Details:
 `src/app/(app)/layout.tsx` wraps every page in the shell: skip link, fixed
 sidebar (from `lg`), header (page title, the demo-data indicator on `/demo`
 only, the account menu or a "Sign in" link, drawer menu button below `lg`) and
-the `main` landmark. The nav comes from `src/config/navigation.ts`; Overview and
-Analytics are available, the other sections are `status: "soon"` and render an
+the `main` landmark. The nav comes from `src/config/navigation.ts`; Overview,
+Analytics and Automations are available, the other sections are `status: "soon"` and render an
 honest "Coming soon" page naming the roadmap phase that delivers them. On
 `/demo` the Overview link points at `/demo`.
 
@@ -276,6 +328,13 @@ data - no Discord server connected" banner. Demo numbers are **never** shown for
 a real community: `/` renders only real bot data (or the install steps).
 
 ## Troubleshooting
+
+**An automation did not post.** Open the execution in `/automations`: its status
+and message come from the error code. `MISSING_PERMISSIONS`: the bot lacks View
+Channels or Send Messages in that channel (see Automations above: re-authorize the
+invite or grant the role, and check channel overrides). Nothing is posted while
+the bot is not running, and only recorded messages count towards the threshold.
+More in the [bot README](src/bot/README.md#troubleshooting).
 
 **Port 5432 is already in use** (`npm run db:up` fails to bind). Another
 PostgreSQL is running. Set `POSTGRES_PORT=5433` in `.env` and change the port in
@@ -317,11 +376,19 @@ authorization expired or was revoked. Use the button to sign in again.
 
 - The bot (`src/bot/`) records message metadata only. Joins, leaves, voice and
   reactions are not collected, so there is no member growth, churn or retention
-  cohort analytics; automation, moderation and XP do not exist yet.
+  cohort analytics; moderation and XP do not exist yet.
 - The live bot has not been started by any automated check: the Gateway
   connection, heartbeat, invite flow, daily aggregation and retention against a
   real server are pending a manual run (see the bot README and
   [docs/PROGRESS.md](docs/PROGRESS.md)).
+- Automations are an MVP and **have never posted to a real Discord server**: one
+  trigger (recorded-message threshold per UTC day), one action (a fixed text, no
+  mentions), at most one run per rule per day, 25 rules per community (the cap can
+  be overshot by one or two under a race). Rules fire only while the bot runs. If
+  the bot cannot record a send's result after posting, the execution turns
+  `UNCERTAIN` after 5 minutes and the Discord message id is lost.
+- Servers that installed the bot before Phase 5 must re-authorize it (or grant
+  the role Send Messages) before automations can post.
 - Analytics show recorded activity only: messages sent while the bot was
   installed and running. A zero day may mean the bot was offline.
 - Totals include everything stored for the community, including events from an

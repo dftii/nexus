@@ -10,9 +10,13 @@ import {
 } from "@/config/navigation";
 
 describe("navigation config", () => {
-  it("has exactly two available items: Overview at / and Analytics (Phase 4)", () => {
+  it("has exactly three available items: Overview, Analytics (Phase 4) and Automations (Phase 5)", () => {
     const available = navigation.filter((item) => item.status === "available");
-    expect(available.map((item) => item.href)).toEqual(["/", "/analytics"]);
+    expect(available.map((item) => item.href)).toEqual([
+      "/",
+      "/analytics",
+      "/automations",
+    ]);
     expect(available[0]).toMatchObject({ label: "Overview", href: "/" });
   });
 

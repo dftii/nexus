@@ -15,6 +15,10 @@ import { getPrismaClient } from "@/server/db/prisma";
 import { createBotClient } from "./client";
 import { BotConfigError, parseBotConfig } from "./config";
 import {
+  createChannelAccess,
+  createDiscordSender,
+} from "./handlers/automation-discord";
+import {
   createChannelDirectory,
   registerChannelHandlers,
 } from "./handlers/channels";
@@ -24,6 +28,8 @@ import { registerMessageHandler } from "./handlers/messages";
 import { createAggregationService } from "./services/aggregation";
 import { createAllowlist } from "./services/allowlist";
 import { createAnalyticsMaintenance } from "./services/analytics-maintenance";
+import { createAutomationEvaluator } from "./services/automation-evaluator";
+import { createPrismaAutomationRepository } from "./services/automation-repository";
 import {
   createChannelSync,
   createPrismaChannelRepository,
@@ -38,6 +44,7 @@ import { createRetentionService } from "./services/retention";
 
 const SHUTDOWN_FLUSH_TIMEOUT_MS = 5_000;
 const SHUTDOWN_ANALYTICS_TIMEOUT_MS = 10_000;
+const SHUTDOWN_AUTOMATIONS_TIMEOUT_MS = 10_000;
 
 async function main(): Promise<number> {
   const logger = createLogger();
@@ -104,6 +111,16 @@ async function main(): Promise<number> {
     beforeRun: () => channelSync.syncAll(),
     logger,
   });
+  const automations = createAutomationEvaluator({
+    repository: createPrismaAutomationRepository(prisma),
+    sender: createDiscordSender(client),
+    access: createChannelAccess(client),
+    communities: () =>
+      cache
+        .entries()
+        .map(([guildId, c]) => ({ communityId: c.communityId, guildId })),
+    logger,
+  });
   const heartbeat = createHeartbeat({
     repository,
     cache,
@@ -122,6 +139,8 @@ async function main(): Promise<number> {
       heartbeat.start();
       // Catch-up aggregation right away, then every 15 minutes.
       analytics.start();
+      // Catch-up evaluation right away, then every minute.
+      automations.start();
     },
   });
   registerGuildHandlers(client, installation);
@@ -141,6 +160,8 @@ async function main(): Promise<number> {
     heartbeat.stop();
     // A run in flight finishes its current community; none starts afterwards.
     await analytics.stop(SHUTDOWN_ANALYTICS_TIMEOUT_MS);
+    // A send in flight must finish (and be recorded) before the client goes.
+    await automations.stop(SHUTDOWN_AUTOMATIONS_TIMEOUT_MS);
     try {
       const { remaining } = await ingestion.stop(SHUTDOWN_FLUSH_TIMEOUT_MS);
       if (remaining > 0) logger.warn("shutdown_unflushed", { remaining });

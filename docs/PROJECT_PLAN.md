@@ -70,10 +70,30 @@ Out of Phase 4 on purpose: member growth, churn, joins and leaves, retention
 cohorts (they need the `GuildMembers` privileged intent), message content,
 encrypting stored Discord tokens, periodic permission re-verification.
 
-## Phase 5 - Automations (rules)
+## Phase 5 - Automations (implemented, pending live check)
 
-Rule engine: triggers (member joined, keyword, inactivity) and actions (assign
-role, send message). Rule editor UI, execution log, dry-run mode.
+First version of the rule engine, deliberately small. One trigger: the messages
+NEXUS has recorded in the current UTC day reach a threshold (optionally in one
+channel). One action: the bot posts a fixed text, with no mentions, in a text or
+announcement channel. A rule fires at most once per rule per UTC day; the
+database enforces it with a unique execution key, and a send Discord does not
+confirm is marked `UNCERTAIN`, never resent automatically, and left to an
+administrator. The bot evaluates enabled rules every 60 s, only for
+allowlisted communities. `/automations` (owners and administrators only) has the
+rule list, the editor and the latest 50 executions. The invite now also asks for
+Send Messages (permissions `3072`); servers that already have the bot must
+re-authorize it or grant the role that permission.
+
+Status: code, migration `20261031000000_automations` and UI states are done, with
+mocked tests plus integration tests for a disposable PostgreSQL (`npm run
+test:db`). The live bot, and a real post in CAPTURAS, were **not** run by an agent;
+see [PROGRESS.md](PROGRESS.md). Phase 5 is closed once the manual test plan in
+`src/bot/README.md` passes.
+
+Out of Phase 5 on purpose: other triggers (member joined, keyword, inactivity)
+and actions (assign role), message templates, dry-run mode, counting messages that
+were not recorded, encrypting stored Discord tokens, periodic permission
+re-verification.
 
 ## Phase 6 - Moderation and audit logs
 

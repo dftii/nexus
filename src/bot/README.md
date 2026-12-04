@@ -15,6 +15,10 @@ What it does, and nothing more:
 4. Rolls the messages up into daily totals, deletes raw messages past the
    retention window once those totals are verified, and keeps a label (name) per
    channel (see [Analytics maintenance](#analytics-maintenance-phase-4)).
+5. Evaluates the automation rules created in the web app and, when one fires,
+   posts its fixed text in the chosen channel (see
+   [Automations](#automations-phase-5)). This is the only thing the bot writes to
+   Discord.
 
 The web app reads those rows to show the bot status and the activity numbers on
 the Overview and `/analytics`. It never talks to the bot directly: the database is
@@ -31,6 +35,9 @@ handlers/            thin: map discord.js objects to ids and delegate
    |   messages.ts    messageCreate             -> ingestion
    |   lifecycle.ts   ready, shard disconnect/resume, errors -> logs
    |   channels.ts    channel / thread events + guildCreate -> channel sync
+   |                   (+ role / own-member updates -> resync, bot_can_send)
+   |   automation-discord.ts  discord.js adapters for the evaluator:
+   |                   send (classify errors), cache-only channel checks
    v
 services/            no discord.js imports; talk to a narrow BotRepository
    |   allowlist       parse and apply DISCORD_GUILD_ALLOWLIST (fail closed)
@@ -44,6 +51,8 @@ services/            no discord.js imports; talk to a narrow BotRepository
    |   retention       verified deletion of old raw events
    |   analytics-maintenance  15-minute scheduler for the two jobs above
    |   channel-sync    channel and thread names into discord_channels
+   |   automation-evaluator   60-second rule evaluation, claim, send, record
+   |   automation-repository  the SQL of the evaluator (claim, transitions)
    |   repository      the only code that talks to Prisma
    v
 PostgreSQL (shared Prisma core: src/server/db/prisma.ts)
@@ -150,6 +159,115 @@ name, and `guildCreate` syncs the whole guild. Only id, name and type are stored
 Retention only deletes after the retention window (30 days at least), so it cannot
 be seen on fresh data; the integration tests exercise it (`npm run test:db`).
 
+## Automations (Phase 5)
+
+Started from the ready handler right after the analytics scheduler
+(`services/automation-evaluator.ts`). Rules are rows in `automation_rules`, written
+by the web app; the bot evaluates them and posts. Decisions: ADR-039 to ADR-044.
+
+**Schedule.** A catch-up pass at once, then one every 60 s (`setInterval`, unref'd).
+Single-flight: a tick that overlaps a running pass is skipped. Independent of
+message handling. A pass visits the enabled rules of the communities in the bot's
+cache (allowlisted servers that exist in NEXUS), oldest first. A rule whose saved
+trigger or action fails the shared Zod schema is skipped and logged
+(`automation_rule_invalid`); an error on one rule is logged
+(`automation_rule_failed`) and the others continue.
+
+**Trigger.** MESSAGE_THRESHOLD: the recorded raw `message_events` of the rule's
+community in the current UTC day `[00:00Z, next 00:00Z)`, with the rule's optional
+channel filter, are counted and compared with the threshold. Only recorded
+messages count: while the bot is offline or not installed nothing is counted. No
+message text is read.
+
+**Action.** SEND_CHANNEL_MESSAGE: the fixed text (at most 2000 characters, no
+templates) is sent with `allowedMentions: { parse: [] }`, so it can never ping a
+user, a role, `@everyone` or `@here`. The channel must be a text (0) or
+announcement (5) channel of the rule's own community.
+
+**At most once per rule per UTC day.** The first pass that reaches the threshold
+inserts the day's execution (`idempotency_key = <ruleId>:<YYYY-MM-DD>`, UNIQUE,
+`INSERT ... ON CONFLICT DO NOTHING`). Only the winner of that insert sends. Editing
+a rule does not reset today's execution. When a stale or retryable execution is
+picked up again, the rule's **current** channel is used (`discord_channel_id` is
+updated when it goes to `RUNNING`).
+
+**States.**
+
+| Status      | Meaning                                                                                                                                             |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PENDING`   | Claimed, nothing sent. If untouched for over 5 minutes (a crash before sending) the next pass resumes it.                                           |
+| `RUNNING`   | The send is in flight. If untouched for over 5 minutes (a crash mid-send) it becomes `UNCERTAIN` / `INTERRUPTED`: the message may have been posted. |
+| `SUCCEEDED` | Discord confirmed; the message id is stored.                                                                                                        |
+| `FAILED`    | A definite failure, retryable or not. Retryable ones are tried again on later passes, at most 3 attempts, only on the same UTC day.                 |
+| `UNCERTAIN` | No confirmation. **Never retried automatically.** An owner or admin resolves it in `/automations` (below).                                          |
+
+**Checks before sending** (Gateway cache only, no REST). A failure here is a
+`FAILED` execution and **also counts as an attempt**, so a guild outage cannot
+retry forever:
+
+1. The channel is a non-deleted `discord_channels` row of the rule's community
+   (`CHANNEL_NOT_FOUND`, or `CHANNEL_NOT_IN_COMMUNITY` for an unknown or another
+   community's channel).
+2. The guild is cached and available and the bot's own member is cached
+   (`GUILD_UNAVAILABLE`, retryable); the channel is in the cache and belongs to
+   that guild (`CHANNEL_NOT_FOUND` / `CHANNEL_NOT_IN_COMMUNITY`).
+3. The channel type is text or announcement (`CHANNEL_NOT_SENDABLE`).
+4. `permissionsFor(me)` has View Channel and Send Messages
+   (`MISSING_PERMISSIONS`).
+
+Then `PENDING -> RUNNING` in one statement that also requires the rule to still be
+enabled (a rule paused after the claim ends as `FAILED` / `RULE_DISABLED`,
+retryable, so re-enabling it the same day may continue).
+
+**Outcome of the send** (`classifySendError`): what matters is whether Discord
+answered.
+
+| Result                                | Execution                      | Retryable |
+| ------------------------------------- | ------------------------------ | --------- |
+| Message created                       | `SUCCEEDED`                    | -         |
+| 429 or rate-limit rejection           | `FAILED` `RATE_LIMITED`        | yes       |
+| 403, code 50013 or 50001              | `FAILED` `MISSING_PERMISSIONS` | no        |
+| 404 or code 10003                     | `FAILED` `CHANNEL_NOT_FOUND`   | no        |
+| Any other 4xx                         | `FAILED` `DISCORD_ERROR`       | no        |
+| 5xx                                   | `UNCERTAIN` `SEND_UNCONFIRMED` | no        |
+| Timeout, network error, anything else | `UNCERTAIN` `SEND_UNCONFIRMED` | no        |
+
+Nothing is retried within the same pass. The bot client is created with
+`rest.retries: 0`, because `@discordjs/rest` would otherwise retry 5xx and network
+errors itself and could post the same message twice, and with
+`rest.rejectOnRateLimit: ["/channels/"]`, because otherwise a 429 would sleep
+inside the pass instead of surfacing as `RATE_LIMITED` (retried on a later pass).
+The bot makes no other REST calls that would need retries.
+
+**Resolving an `UNCERTAIN` execution** (web, OWNER or ADMIN, once per execution):
+_mark as sent_ makes it `SUCCEEDED` and records who and when; _allow a retry_
+makes it a retryable `FAILED`, but only on the execution's own UTC day and with
+fewer than 3 attempts. On a past day only the resolution is recorded (a retry
+would post a stale message).
+
+**Channel permission hint.** `discord_channels.bot_can_send` is computed on every
+channel sync from the Gateway cache (View Channel + Send Messages through
+`permissionsFor(me)`; `NULL` when unknown, or for threads). A guild is re-synced
+on `GuildRoleUpdate` and on `GuildMemberUpdate` of the bot itself, and every
+15-minute analytics pass re-syncs all guilds, which heals a missed event. It only
+feeds a hint in the rule editor; the bot re-checks before every send. Each role
+update triggers one re-sync (no debounce).
+
+**Shutdown.** `stop(10 s)` clears the timer and waits for the pass in flight
+(`automation_stop_timeout` if it does not finish), before the message buffer is
+flushed and the client destroyed, so a send in flight is recorded first.
+
+**Logs** (JSON, counts and ids only; never the message text, never author ids):
+`automation_run_started`, `automation_run_finished`, `automation_executed`,
+`automation_rule_invalid`, `automation_rule_failed` (see the table below).
+
+**Known limits.** Live Discord is untested. `guild.members.me` must be in the cache
+(it comes with the `Guilds` intent; not yet checked live). If recording the result
+fails after a successful send, the execution turns `UNCERTAIN` after 5 minutes and
+the Discord message id is lost. The 25-rule cap per community is enforced
+count-then-create in the web app and may be overshot by one or two under a race.
+Only recorded messages count.
+
 ## Intents and why
 
 Exactly two, in `client.ts`:
@@ -159,7 +277,8 @@ Exactly two, in `client.ts`:
 - `GuildMessages`: `messageCreate` events.
 
 Not requested, on purpose: `MessageContent`, `GuildMembers`, `GuildPresences`
-(privileged intents, not needed). Without `MessageContent` Discord does not send
+(privileged intents, not needed; sending a message needs no intent, only the
+Send Messages permission). Without `MessageContent` Discord does not send
 the text of ordinary messages to the bot at all, which backs the privacy rule
 below. The message cache is disabled: messages are processed as they arrive and
 never retained.
@@ -186,8 +305,15 @@ the analytics job).
 Derived, still metadata only (Phase 4): `community_daily_activity` and
 `channel_daily_activity` (message count and distinct authors per UTC day, no author
 ids; kept indefinitely) and `discord_channels` (channel id, name, type, deleted
-flag; no permissions or topics). Raw `message_events` older than
+flag and, since Phase 5, `bot_can_send`, a yes/no/unknown for the bot's own
+permission; no topics). Raw `message_events` older than
 `MESSAGE_EVENT_RETENTION_DAYS` are deleted once their daily totals are verified.
+
+Phase 5 adds `automation_rules` (written by the web: the admin's rule, including the
+fixed text to post) and `automation_executions` (written by the bot: one row per
+rule and UTC day with status, attempts, the trigger count, the target channel id,
+the posted message id and an error code). Message content that users send is still
+never read or stored.
 
 ## What is NOT collected
 
@@ -227,14 +353,21 @@ server first. The bot never creates communities.
 On the Overview of a community whose bot is not installed, **Invite bot** opens:
 
 ```
-https://discord.com/oauth2/authorize?client_id=<AUTH_DISCORD_ID>&scope=bot&permissions=1024&guild_id=<server id>&disable_guild_select=true
+https://discord.com/oauth2/authorize?client_id=<AUTH_DISCORD_ID>&scope=bot&permissions=3072&guild_id=<server id>&disable_guild_select=true
 ```
 
 - `scope=bot` only (no `applications.commands`).
-- `permissions=1024` is **View Channels** (bit `1 << 10`) and nothing else: no
-  Send Messages, no Manage \*, no Administrator. The Gateway only delivers
-  message events for channels the bot can see.
+- `permissions=3072` is **View Channels** (bit `1 << 10` = 1024) plus **Send
+  Messages** (bit `1 << 11` = 2048) and nothing else: no Manage \*, no
+  Administrator. The Gateway only delivers message events for channels the bot can
+  see; Send Messages is used only by automation rules, and those messages never
+  mention anyone. Until Phase 4 the value was 1024.
 - The link pre-selects the server and locks the picker. It contains no secret.
+- **Servers that already have the bot do not gain Send Messages** because the link
+  changed. To enable automations there, either open the invite link again
+  (`/automations` has a **Re-authorize the bot** button) and authorize it, or give
+  the NEXUS bot role Send Messages in Server Settings -> Roles. A channel
+  permission override can still deny it per channel.
 
 Opening or approving the link does not mark anything as installed. Installation
 is confirmed by the bot itself when it sees the server on the Gateway.
@@ -271,6 +404,12 @@ JSON lines on stdout, one object per line (`level`, `event`, fields):
 | `retention_skipped`               | Verification failed (`reason`, `mismatchedDays`, `missingAggregates`); nothing deleted.   |
 | `channels_synced`                 | A guild's channel labels were upserted (`channels` = how many).                           |
 | `channel_sync_failed` and similar | Channel metadata could not be written; counts and analytics are unaffected.               |
+| `automation_run_started`          | An evaluator pass begins; `communities` and `rules` it will visit.                        |
+| `automation_run_finished`         | The pass ended: `succeeded`, `failed`, `uncertain`, `errors`, `durationMs`.               |
+| `automation_executed`             | A rule was sent or failed: `ruleId`, `communityId`, `status`, `errorCode`, `attempts`.    |
+| `automation_rule_invalid`         | A rule's saved config fails validation; skipped, nothing sent (`ruleId`, `communityId`).  |
+| `automation_rule_failed`          | Evaluating one rule threw (usually the database); the others continue, retried next pass. |
+| `automation_stop_timeout`         | Shutdown gave up waiting for the pass in flight.                                          |
 | `shutdown_started` / `_complete`  | Graceful shutdown.                                                                        |
 
 Heartbeats are logged at `debug` level, which is below the default `info`, so a
@@ -313,6 +452,31 @@ never writes "offline": the web app derives the status
   `bot_connected`.
 - **No messages are counted.** The bot can only see channels where it has View
   Channels. Check channel permission overrides.
+- **A rule never fires.** The rule must be enabled, the bot running and the server
+  allowlisted and known to NEXUS; look for `automation_run_started` every minute.
+  Only messages the bot recorded today (UTC) count, so check `ingest_flush` and
+  that the number reaches the threshold (in the rule's channel, if it has a
+  filter). A rule that already ran today does not run again until 00:00 UTC.
+- **`automation_executed` with `MISSING_PERMISSIONS`.** The bot lacks View Channel or
+  Send Messages in the target channel. If the bot was installed before Phase 5,
+  re-authorize the invite link or give the NEXUS role Send Messages; also check the
+  channel's permission overrides. This failure is not retryable: the day's
+  execution stays `FAILED` and the rule is tried again on the next UTC day.
+- **`GUILD_UNAVAILABLE`, `CHANNEL_NOT_FOUND`, `CHANNEL_NOT_IN_COMMUNITY`.** The
+  server or channel is not in the bot's Gateway cache (outage, channel deleted, or
+  the rule points to a channel of another server). Edit the rule and pick a
+  channel from the list. `GUILD_UNAVAILABLE` is retried automatically.
+- **`RATE_LIMITED`.** Discord told the bot to slow down; it retries on a later
+  pass, at most 3 attempts.
+- **An execution is `UNCERTAIN`.** Discord did not confirm (timeout, 5xx, or the
+  bot stopped while sending). Look in the channel: if the message is there, choose
+  **Mark as sent** in `/automations`; if not, **Allow a retry** (same UTC day only).
+  It is never resent automatically.
+- **`automation_rule_invalid`.** The saved JSON no longer matches the schema
+  (edited by hand, or an old row). Open the rule in `/automations`, fix and save.
+- **`channels_synced` is fine but the editor says "unknown" for the bot's
+  permission.** `bot_can_send` is `NULL` until the bot's own member is cached; it
+  heals on the next sync (at most 15 minutes) or after a role change.
 - **Everything works but the page looks stale.** The Overview refreshes itself
   every 30 s; reload to force it.
 - **`config_invalid` naming `MESSAGE_EVENT_RETENTION_DAYS`.** It must be an
@@ -338,8 +502,8 @@ signed in to NEXUS with Discord, and `DISCORD_BOT_TOKEN` in `.env`.
 2. In NEXUS go to `/onboarding` and select CAPTURAS. The Overview shows "Bot not
    installed" and the **Invite bot** button.
 3. Click **Invite bot**, choose nothing (the server is pre-selected), check that
-   the only permission listed is View Channels, and authorize. The Overview does
-   not change yet: the link alone confirms nothing.
+   the permissions listed are View Channels and Send Messages (nothing else), and
+   authorize. The Overview does not change yet: the link alone confirms nothing.
 4. Run `npm run bot:start`. Expect `bot_starting`, `gateway_ready`,
    `reconcile_done` and `bot_connected` in the logs.
 5. Within 30 s the Overview shows **Bot online**, "Installed (collecting since)"
@@ -364,3 +528,38 @@ signed in to NEXUS with Discord, and `DISCORD_BOT_TOKEN` in `.env`.
 11. Analytics (Phase 4): start the bot again, send messages, and follow
     [Verifying it by hand](#verifying-it-by-hand). `/analytics` should show the
     messages from the last days with the channel names.
+
+### Automations (Phase 5)
+
+Same prerequisites, plus the bot installed in CAPTURAS and recording messages. The
+bot is started by you, never by an agent.
+
+1. Apply the migration (`npm run db:deploy`, migration `20261031000000_automations`)
+   and **restart both `npm run dev` and the bot** so they load the new Prisma
+   client.
+2. Give the bot Send Messages: open **Re-authorize the bot** on `/automations`
+   (or the invite link) and authorize, or give the NEXUS role Send Messages in
+   Server Settings. Check the permissions Discord lists: View Channels and Send
+   Messages only.
+3. Start the web (`npm run dev`) and, in another terminal, the bot
+   (`npm run bot:start`). Expect `automation_run_started` about once a minute.
+4. In `/automations` create a rule with a threshold of 1 to 3, the text you want and
+   a target channel from the list (the editor flags channels where the bot cannot
+   post).
+5. Send that many messages in CAPTURAS and wait up to 60 s. Expect
+   `automation_executed` with `status: "SUCCEEDED"`, the message in the target
+   channel, and a `SUCCEEDED` row in the history of `/automations`.
+6. Check the message appears only in the selected channel and mentions nobody (put
+   `@everyone` or a role mention in a test rule's text: it must show as plain text
+   and ping no one).
+7. Create a second rule with a threshold not reached yet and pause it, then send
+   the messages: nothing is posted and no execution is created for it.
+8. Send more messages the same UTC day: no second post for the first rule.
+9. Deny Send Messages for the bot in the target channel with a channel permission
+   override and use another rule (or wait for the next UTC day): the history shows
+   `FAILED` with `MISSING_PERMISSIONS` and the bot posts nothing.
+10. Check the bot logs for the whole run: no message text and no tokens, only
+    ids, counts, statuses and error codes.
+
+`UNCERTAIN` (timeouts, 5xx, a crash mid-send) cannot be provoked on demand; it is
+covered by the automated tests only.

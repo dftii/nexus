@@ -1,4 +1,5 @@
 import { ChannelType, Events, type Client } from "discord.js";
+import { botCanSend, type PermissionSource } from "./automation-discord";
 import type {
   ChannelDirectory,
   ChannelInfo,
@@ -20,7 +21,7 @@ const MESSAGE_CHANNEL_TYPES: ReadonlySet<number> = new Set([
 ]);
 
 /** The only channel fields read; a discord.js channel satisfies it structurally. */
-export interface ChannelSource {
+export interface ChannelSource extends Partial<PermissionSource> {
   readonly id: string;
   readonly type: number;
   readonly name?: string | null;
@@ -48,7 +49,7 @@ export function createChannelDirectory(client: Client): ChannelDirectory {
       const out: ChannelInfo[] = [];
       for (const channel of guild.channels.cache.values()) {
         const info = toChannelInfo(channel);
-        if (info) out.push(info);
+        if (info) out.push({ ...info, botCanSend: botCanSend(channel) });
       }
       return out;
     },
@@ -62,7 +63,7 @@ export function registerChannelHandlers(
 ): void {
   const upsert = (channel: ChannelSource) => {
     const info = toChannelInfo(channel);
-    if (info) void sync.upsert(info);
+    if (info) void sync.upsert({ ...info, botCanSend: botCanSend(channel) });
   };
   const remove = (channel: ChannelSource) => {
     if (channel.guildId) {
@@ -78,4 +79,15 @@ export function registerChannelHandlers(
   client.on(Events.ThreadCreate, upsert);
   client.on(Events.ThreadUpdate, (_old, thread) => upsert(thread));
   client.on(Events.ThreadDelete, remove);
+
+  // The bot's permissions changed (Guilds intent delivers role updates; an
+  // update of its own member may not arrive without GuildMembers, so the
+  // periodic syncAll in the analytics run heals that case).
+  client.on(
+    Events.GuildRoleUpdate,
+    (_old, role) => void sync.syncGuild(role.guild.id),
+  );
+  client.on(Events.GuildMemberUpdate, (_old, member) => {
+    if (member.id === client.user?.id) void sync.syncGuild(member.guild.id);
+  });
 }

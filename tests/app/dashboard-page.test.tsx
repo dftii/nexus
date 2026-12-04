@@ -125,11 +125,12 @@ describe("/ (Overview)", () => {
     ).toBeInTheDocument();
     expect(screen.getByText(/never the message text/i)).toBeInTheDocument();
     expect(screen.getByText(/View Channels/)).toBeInTheDocument();
+    expect(screen.getByText(/Send Messages/)).toBeInTheDocument();
 
     const invite = screen.getByRole("link", { name: /Invite bot/ });
     expect(invite).toHaveAttribute(
       "href",
-      `https://discord.com/oauth2/authorize?client_id=${CLIENT_ID}&scope=bot&permissions=1024&guild_id=${GUILD_ID}&disable_guild_select=true`,
+      `https://discord.com/oauth2/authorize?client_id=${CLIENT_ID}&scope=bot&permissions=3072&guild_id=${GUILD_ID}&disable_guild_select=true`,
     );
     expect(invite).toHaveAttribute("target", "_blank");
     expect(invite).toHaveAttribute("rel", "noopener noreferrer");

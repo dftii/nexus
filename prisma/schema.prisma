@@ -42,10 +42,12 @@ model User {
   image         String?
   emailVerified DateTime? @map("email_verified")
 
-  accounts         Account[]
-  sessions         Session[]
-  ownedCommunities Community[]
-  memberships      CommunityMembership[]
+  accounts                     Account[]
+  sessions                     Session[]
+  ownedCommunities             Community[]
+  memberships                  CommunityMembership[]
+  automationRules              AutomationRule[]
+  resolvedAutomationExecutions AutomationExecution[]
 
   @@map("users")
 }
@@ -76,12 +78,14 @@ model Community {
   createdAt                 DateTime  @default(now()) @map("created_at")
   updatedAt                 DateTime  @updatedAt @map("updated_at")
 
-  owner           User?                    @relation(fields: [ownerId], references: [id], onDelete: Restrict)
-  memberships     CommunityMembership[]
-  messageEvents   MessageEvent[]
-  dailyActivity   CommunityDailyActivity[]
-  channelActivity ChannelDailyActivity[]
-  channels        DiscordChannel[]
+  owner                User?                    @relation(fields: [ownerId], references: [id], onDelete: Restrict)
+  memberships          CommunityMembership[]
+  messageEvents        MessageEvent[]
+  dailyActivity        CommunityDailyActivity[]
+  channelActivity      ChannelDailyActivity[]
+  channels             DiscordChannel[]
+  automationRules      AutomationRule[]
+  automationExecutions AutomationExecution[]
 
   @@index([ownerId])
   @@map("communities")
@@ -218,6 +222,11 @@ model DiscordChannel {
   name             String
   /// discord.js `ChannelType` numeric value.
   type             Int
+  /// Phase 5: whether the bot itself can post here (View Channel + Send
+  /// Messages after channel overrides), computed by the bot from the Gateway
+  /// cache on every channel sync. Null = not computed yet. A hint for the
+  /// rule editor only; the bot re-checks right before every send.
+  botCanSend       Boolean?  @map("bot_can_send")
   /// Set when Discord reports the channel deleted; the label is kept so old
   /// analytics still read well.
   deletedAt        DateTime? @map("deleted_at")
@@ -227,4 +236,104 @@ model DiscordChannel {
 
   @@index([communityId])
   @@map("discord_channels")
+}
+
+enum AutomationTriggerType {
+  /// Recorded messages in one UTC calendar day reach a threshold.
+  MESSAGE_THRESHOLD
+
+  @@map("automation_trigger_type")
+}
+
+enum AutomationActionType {
+  /// Post a fixed text to one channel of the rule's own community.
+  SEND_CHANNEL_MESSAGE
+
+  @@map("automation_action_type")
+}
+
+enum AutomationExecutionStatus {
+  /// Claimed by the bot; nothing has been sent yet (safe to resume).
+  PENDING
+  /// The send request is in flight; a crash here means the outcome is unknown.
+  RUNNING
+  SUCCEEDED
+  /// Discord answered with an error, or a pre-check failed: nothing was posted.
+  FAILED
+  /// No answer from Discord (timeout, network): the message may or may not
+  /// exist. Never retried automatically; an administrator decides.
+  UNCERTAIN
+
+  @@map("automation_execution_status")
+}
+
+/// Phase 5: an automation rule of one community. `triggerConfig` and
+/// `actionConfig` are validated JSON (src/lib/automations.ts) on write in the
+/// web app AND on read in the bot. No user-supplied code or expressions.
+model AutomationRule {
+  id            String                @id @default(cuid())
+  communityId   String                @map("community_id")
+  /// The member who created it; kept null if that user is deleted.
+  createdById   String?               @map("created_by_id")
+  name          String
+  enabled       Boolean               @default(true)
+  triggerType   AutomationTriggerType @map("trigger_type")
+  triggerConfig Json                  @map("trigger_config")
+  actionType    AutomationActionType  @map("action_type")
+  actionConfig  Json                  @map("action_config")
+  createdAt     DateTime              @default(now()) @map("created_at")
+  updatedAt     DateTime              @updatedAt @map("updated_at")
+
+  community  Community             @relation(fields: [communityId], references: [id], onDelete: Cascade)
+  createdBy  User?                 @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  executions AutomationExecution[]
+
+  /// Also stops a double-submitted create form from making two rules.
+  @@unique([communityId, name])
+  @@index([enabled])
+  @@map("automation_rules")
+}
+
+/// Phase 5: one attempt-set of a rule in one trigger window. `idempotencyKey`
+/// (`<ruleId>:<YYYY-MM-DD>`) is unique, so a rule runs at most once per UTC day
+/// however often or concurrently it is evaluated. Holds no message content and
+/// no Discord payloads.
+model AutomationExecution {
+  id               String                    @id @default(cuid())
+  ruleId           String                    @map("rule_id")
+  communityId      String                    @map("community_id")
+  idempotencyKey   String                    @unique @map("idempotency_key")
+  /// First instant of the trigger window (00:00Z of the UTC day).
+  windowStart      DateTime                  @map("window_start")
+  status           AutomationExecutionStatus @default(PENDING)
+  /// Send attempts made (bounded; see the bot's evaluator).
+  attempts         Int                       @default(0)
+  /// FAILED only: true when trying again cannot post twice (Discord refused
+  /// or nothing was sent) and may succeed later.
+  retryable        Boolean                   @default(false)
+  /// Recorded messages counted when the threshold was reached.
+  triggerCount     Int                       @map("trigger_count")
+  /// Target channel at execution time (the rule may be edited later).
+  discordChannelId String                    @map("discord_channel_id")
+  /// Set when Discord confirmed the message.
+  discordMessageId String?                   @map("discord_message_id")
+  /// Stable machine code (e.g. MISSING_PERMISSIONS) and a safe human message.
+  errorCode        String?                   @map("error_code")
+  errorMessage     String?                   @map("error_message")
+  /// Administrator decision on an UNCERTAIN execution.
+  resolvedAt       DateTime?                 @map("resolved_at")
+  resolvedById     String?                   @map("resolved_by_id")
+  createdAt        DateTime                  @default(now()) @map("created_at")
+  startedAt        DateTime?                 @map("started_at")
+  completedAt      DateTime?                 @map("completed_at")
+  updatedAt        DateTime                  @updatedAt @map("updated_at")
+
+  rule       AutomationRule @relation(fields: [ruleId], references: [id], onDelete: Cascade)
+  community  Community      @relation(fields: [communityId], references: [id], onDelete: Cascade)
+  resolvedBy User?          @relation(fields: [resolvedById], references: [id], onDelete: SetNull)
+
+  @@index([ruleId, createdAt])
+  @@index([communityId, createdAt])
+  @@index([status])
+  @@map("automation_executions")
 }

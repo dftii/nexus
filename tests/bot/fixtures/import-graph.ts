@@ -8,10 +8,13 @@ async function run() {
   const modules = [
     "@/bot/config",
     "@/bot/client",
+    "@/bot/handlers/automation-discord",
     "@/bot/handlers/guilds",
     "@/bot/handlers/messages",
     "@/bot/handlers/lifecycle",
     "@/bot/services/allowlist",
+    "@/bot/services/automation-evaluator",
+    "@/bot/services/automation-repository",
     "@/bot/services/batch-writer",
     "@/bot/services/community-cache",
     "@/bot/services/heartbeat",

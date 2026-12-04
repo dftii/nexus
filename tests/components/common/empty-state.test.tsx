@@ -50,12 +50,12 @@ describe("StatCard", () => {
 
 describe("ComingSoon", () => {
   it("states the section is not built and names the roadmap phase", () => {
-    render(<ComingSoon href="/automations" />);
+    render(<ComingSoon href="/moderation" />);
     expect(screen.getByText("Coming soon")).toBeInTheDocument();
     expect(
-      screen.getByRole("heading", { name: /Automations is not available/ }),
+      screen.getByRole("heading", { name: /Moderation is not available/ }),
     ).toBeInTheDocument();
-    expect(screen.getByText(/Planned for Phase 5/)).toBeInTheDocument();
+    expect(screen.getByText(/Planned for Phase 6/)).toBeInTheDocument();
     expect(
       screen.getByRole("link", { name: /Back to Overview/ }),
     ).toHaveAttribute("href", "/");

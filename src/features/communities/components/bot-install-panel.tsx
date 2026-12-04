@@ -69,8 +69,11 @@ export function BotInstallPanel({
             <ul className="list-disc space-y-1 pl-5 text-sm text-muted-foreground">
               <li>View Channels, so Discord delivers the message events.</li>
               <li>
-                It does not ask to send messages, manage anything or be an
-                administrator.
+                Send Messages, only used by the automation rules you create. It
+                never mentions anyone.
+              </li>
+              <li>
+                It does not ask to manage anything or be an administrator.
               </li>
             </ul>
           </section>

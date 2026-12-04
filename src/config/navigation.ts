@@ -64,14 +64,10 @@ export const navigation: readonly NavItem[] = [
     label: "Automations",
     href: "/automations",
     icon: Workflow,
-    status: "soon",
+    status: "available",
     phase: 5,
-    description: "Rules that react to what happens in your server.",
-    planned: [
-      "Triggers such as a member joining, a keyword or inactivity",
-      "Actions such as assigning a role or sending a message",
-      "A rule editor, an execution log and a dry-run mode",
-    ],
+    description:
+      "Rules that post a message when your server reaches an activity level.",
   },
   {
     label: "Moderation",

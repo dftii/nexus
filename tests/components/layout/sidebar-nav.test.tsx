@@ -31,7 +31,9 @@ describe("SidebarNav", () => {
     const analytics = screen.getByRole("link", { name: "Analytics" });
     expect(within(analytics).queryByText("Soon")).not.toBeInTheDocument();
     const automations = screen.getByRole("link", { name: /Automations/ });
-    expect(within(automations).getByText("Soon")).toBeInTheDocument();
+    expect(within(automations).queryByText("Soon")).not.toBeInTheDocument();
+    const moderation = screen.getByRole("link", { name: /Moderation/ });
+    expect(within(moderation).getByText("Soon")).toBeInTheDocument();
   });
 
   it("marks only the current page with aria-current", () => {

@@ -5,9 +5,10 @@ import { describeError, type Logger } from "./logger";
 
 /**
  * Channel metadata (Phase 4): a display label per channel or thread, so the
- * analytics can show names instead of ids. Labels only: id, name, type. No
- * permissions, topics or messages. Sourced from the Gateway guild cache; there
- * are no REST calls, and a failure only logs.
+ * analytics can show names instead of ids. Labels only: id, name, type, plus
+ * (Phase 5) whether the bot itself can post there. No topics or messages.
+ * Sourced from the Gateway guild cache; there are no REST calls, and a failure
+ * only logs.
  */
 export interface ChannelInfo {
   id: string;
@@ -15,6 +16,8 @@ export interface ChannelInfo {
   name: string;
   /** discord.js `ChannelType` numeric value. */
   type: number;
+  /** Bot has View Channel + Send Messages here. Null/absent = unknown. */
+  botCanSend?: boolean | null;
 }
 
 export interface ChannelRepository {
@@ -53,17 +56,23 @@ export function createPrismaChannelRepository(
     async upsertChannels(communityId, guildId, channels, at) {
       if (channels.length === 0) return;
       const json = JSON.stringify(
-        channels.map(({ id, name, type }) => ({ id, name, type })),
+        channels.map(({ id, name, type, botCanSend }) => ({
+          id,
+          name,
+          type,
+          bot_can_send: botCanSend ?? null,
+        })),
       );
       const atIso = at.toISOString();
       // One statement for the whole guild (can be hundreds of channels).
       await db.$executeRaw`
         INSERT INTO discord_channels
-          (discord_channel_id, community_id, discord_guild_id, name, type, deleted_at, updated_at)
-        SELECT x.id, ${communityId}, ${guildId}, x.name, x.type, NULL, ${atIso}::timestamp
-        FROM jsonb_to_recordset(${json}::jsonb) AS x(id text, name text, type int)
+          (discord_channel_id, community_id, discord_guild_id, name, type, bot_can_send, deleted_at, updated_at)
+        SELECT x.id, ${communityId}, ${guildId}, x.name, x.type, x.bot_can_send, NULL, ${atIso}::timestamp
+        FROM jsonb_to_recordset(${json}::jsonb) AS x(id text, name text, type int, bot_can_send boolean)
         ON CONFLICT (discord_channel_id) DO UPDATE
           SET name = EXCLUDED.name, type = EXCLUDED.type,
+              bot_can_send = EXCLUDED.bot_can_send,
               deleted_at = NULL, updated_at = EXCLUDED.updated_at`;
     },
 

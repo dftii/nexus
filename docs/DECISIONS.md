@@ -612,6 +612,8 @@ day }`. The `session` callback builds the session from scratch from three
   compromised bot token can do little more than read metadata of visible channels.
   If a later phase needs more (for example moderation), the permissions integer
   changes in one place and existing installs must re-authorize.
+  **Updated in Phase 5:** the integer is now 3072 (View Channels + Send Messages),
+  see [ADR-043](#adr-043).
 
 <a id="adr-030"></a>
 
@@ -838,3 +840,222 @@ discord_guild_id, name, type, deleted_at, updated_at)` stores labels only. The
 - **Consequence:** the in-memory fake of the Prisma client stays for unit tests;
   the integration suite is the only check that the SQL itself is right. Setup is
   documented in [PROGRESS.md](PROGRESS.md) (Phase 4).
+
+<a id="adr-039"></a>
+
+## ADR-039: Automation rules: one trigger, one action, one run per UTC day
+
+- **Context:** Phase 5 is an MVP of the rule engine. It must be safe to run
+  unattended (no spam, no double posts) before it grows more triggers.
+- **Decision:**
+  - Two additive tables (migration `20261031000000_automations`):
+    `automation_rules` (community, creator, `name` unique per community,
+    `enabled`, `trigger_type`, `trigger_config` JSON, `action_type`,
+    `action_config` JSON) and `automation_executions` (ADR-040). Both cascade with
+    the community; `created_by_id` / `resolved_by_id` become null if the user is
+    deleted. `discord_channels.bot_can_send` is new (ADR-043).
+  - The only trigger is `MESSAGE_THRESHOLD`: the **recorded** raw `message_events`
+    of the rule's community in the current UTC day `[00:00Z, next 00:00Z)`, with
+    an optional channel filter, reach `threshold` (1 to 100000). The only action
+    is `SEND_CHANNEL_MESSAGE`: a fixed text of 1 to 2000 characters in a text or
+    announcement channel of the same community. No templates, no variables, no
+    mentions.
+  - `src/lib/automations.ts` holds the Zod schemas, the limits and the error
+    codes. The web validates with them on write and the bot **re-validates on
+    every read**: a row that fails is skipped with `automation_rule_invalid`
+    (config JSON is never trusted just because it is in the database).
+  - "Recorded messages only": the count is what the bot saw while it was running
+    and could see the channel. A bot that was offline or not installed counts
+    nothing; no history is read from Discord and no new intent is added. Raw
+    events of today always exist (retention never touches today).
+  - The window is the UTC day of evaluation. A rule fires at most once per UTC
+    day; **editing a rule does not reset today's execution**, and the count
+    restarts at 00:00 UTC.
+- **Consequence:** the behaviour is easy to explain and to test. Not built: other
+  triggers (joins, keywords, inactivity), other actions (roles), templates,
+  dry-run, per-rule time windows.
+
+<a id="adr-040"></a>
+
+## ADR-040: Idempotent executions and the UNCERTAIN state
+
+- **Context:** a Discord message cannot be un-sent, and "the request timed out"
+  does not mean "it was not posted".
+- **Decision:**
+  - **Idempotency.** `automation_executions.idempotency_key` is
+    `<ruleId>:<YYYY-MM-DD>` (`executionKey`, UTC) and is UNIQUE in PostgreSQL. The
+    bot claims the day with `INSERT ... ON CONFLICT (idempotency_key) DO NOTHING
+RETURNING id`; no row means another evaluator owns it. So there is at most
+    one execution per rule per UTC day, also with concurrent evaluators or two bot
+    processes. Every later transition is a conditional single-statement `UPDATE`
+    (`WHERE id = ... AND status = ...`), so two writers can never both win.
+  - **States.**
+    - `PENDING`: claimed, nothing sent. Stale after 5 minutes (a crash before
+      sending): safe to resume, re-claimed with a conditional update.
+    - `RUNNING`: the send is in flight. `PENDING -> RUNNING` also requires, in the
+      same statement, that the rule is still enabled, and increments `attempts`.
+      Stale after 5 minutes (a crash mid-send) it becomes `UNCERTAIN` /
+      `INTERRUPTED`, never resumed.
+    - `SUCCEEDED`: Discord confirmed; the message id is stored.
+    - `FAILED`: a definite failure, `retryable` or not. A retryable one is
+      re-claimed on later passes while `attempts < 3` (`MAX_SEND_ATTEMPTS`), in the
+      same UTC window only.
+    - `UNCERTAIN`: no confirmation. **Never retried automatically**, because the
+      message may exist.
+  - On a re-claim the rule's **current** channel is used (`discord_channel_id` is
+    updated when the execution goes to `RUNNING`). A rule paused between the claim
+    and the send ends as `FAILED` / `RULE_DISABLED`, retryable, so re-enabling it
+    the same day may continue.
+  - **Resolution.** In the UI an OWNER or ADMIN resolves an `UNCERTAIN` execution
+    once. **Mark as sent** -> `SUCCEEDED` with `resolvedAt` / `resolvedById`.
+    **Allow a retry** -> `FAILED`, `retryable`, only while it is still the
+    execution's own UTC day and `attempts < 3` (otherwise refused). On a past day
+    a retry is not offered and only the resolution is recorded, since a retry
+    would post a stale message. The update is conditional (`status = UNCERTAIN`
+    and `resolved_at IS NULL`), so two admins cannot both decide.
+  - The stored `error_message` is a copy of the fixed text for the code; the web
+    never reads it and renders the text from `EXECUTION_ERROR_MESSAGES[code]`.
+- **Consequence:** the failure mode is "an admin has to look", never "posted
+  twice". Known limit: if recording the result fails after a successful send, the
+  execution turns `UNCERTAIN` after 5 minutes and the Discord message id is lost.
+
+<a id="adr-041"></a>
+
+## ADR-041: Send safety: pre-checks, error classification, REST without retries
+
+- **Decision:**
+  - **No pings.** The send passes `allowedMentions` with an empty `parse` list, so
+    no user, role, `@everyone` or `@here` mention is resolved, whatever the text
+    says. The target must be a text (0) or announcement (5) channel of the same
+    community, checked when the rule is saved and again before each send.
+  - **Pre-send checks use the Gateway cache only (no REST).** In order: the
+    channel is a non-deleted `discord_channels` row of the rule's community
+    (`CHANNEL_NOT_FOUND` / `CHANNEL_NOT_IN_COMMUNITY`); the guild is cached,
+    available and the bot's own member is cached (`GUILD_UNAVAILABLE`,
+    retryable); the channel is in the cache and belongs to that guild; its type is
+    sendable (`CHANNEL_NOT_SENDABLE`); `permissionsFor(me)` has View Channel and
+    Send Messages (`MISSING_PERMISSIONS`). A pre-send failure is `FAILED` and also
+    **counts as an attempt**, so a guild outage cannot retry forever.
+  - **Outcome classification** (`classifySendError`), by whether Discord answered:
+
+    | Outcome                               | Status      | Code                  | Retryable |
+    | ------------------------------------- | ----------- | --------------------- | --------- |
+    | 429 or `RateLimitError`               | `FAILED`    | `RATE_LIMITED`        | yes       |
+    | 403, code 50013 or 50001              | `FAILED`    | `MISSING_PERMISSIONS` | no        |
+    | 404 or code 10003                     | `FAILED`    | `CHANNEL_NOT_FOUND`   | no        |
+    | any other 4xx                         | `FAILED`    | `DISCORD_ERROR`       | no        |
+    | 5xx                                   | `UNCERTAIN` | `SEND_UNCONFIRMED`    | no        |
+    | timeout, network error, anything else | `UNCERTAIN` | `SEND_UNCONFIRMED`    | no        |
+    | rule paused between claim and send    | `FAILED`    | `RULE_DISABLED`       | yes       |
+
+    A 4xx other than 429 proves the message was not posted; a 5xx or silence does
+    not. Nothing is retried inside the same pass. At most 3 attempts per
+    execution, across passes.
+
+  - **`createBotClient` sets `rest.retries: 0`.** `@discordjs/rest` would
+    otherwise retry 5xx and network errors itself, and a retried `send` can post
+    twice. The bot makes no other REST calls that need retries.
+  - **`rest.rejectOnRateLimit: ["/channels/"]`.** Otherwise a 429 sleeps inside
+    the pass for `Retry-After`; instead it surfaces, is recorded as `RATE_LIMITED`
+    and is tried again on a later pass.
+
+- **Consequence:** an unanswered send is recorded and left to an admin. The
+  cache-only checks see a permission change without extra calls; the Discord
+  answer to the send itself remains the final authority.
+
+<a id="adr-042"></a>
+
+## ADR-042: Automation evaluator in the bot process
+
+- **Decision:** `createAutomationEvaluator`
+  (`src/bot/services/automation-evaluator.ts`, persistence in
+  `automation-repository.ts`, discord.js adapters in
+  `handlers/automation-discord.ts`) is started from the ready handler after the
+  analytics scheduler.
+  - A catch-up pass at once, then every 60 s (`setInterval`, unref'd). It is
+    single-flight (an overlapping tick is skipped) and independent of message
+    handling. A pass takes the enabled rules of the communities in the bot's cache
+    (allowlisted and known to NEXUS), oldest first. A rule whose saved config is
+    invalid is skipped (`automation_rule_invalid`). An error on one rule is logged
+    (`automation_rule_failed`) and does not stop the others.
+  - Per rule: look at today's execution (`decideExecution`, pure); with none,
+    count the recorded messages and claim when the threshold is reached
+    (ADR-040); then pre-checks, `PENDING -> RUNNING`, send, record the result
+    (ADR-041).
+  - Everything outside is injected (repository, sender, channel access, clock,
+    community list), so the logic is tested with a fake sender and a fake clock.
+  - Shutdown: `stop(10 s)` clears the timer and **awaits the pass in flight**
+    (`automation_stop_timeout` if it does not finish) before the message buffer is
+    flushed and the client is destroyed, so a send in flight is recorded first.
+  - Logs: `automation_run_started` / `automation_run_finished` (counts and
+    duration), `automation_executed` (rule id, community id, status, error code,
+    attempts), `automation_rule_invalid`, `automation_rule_failed`,
+    `automation_run_failed`. Never the message text and never author ids.
+- **Consequence:** no queue or cron infrastructure. With several bot processes the
+  idempotency key and the conditional updates keep it correct; running them is not
+  a supported setup yet. Rules fire only while the bot runs and sees the
+  community.
+
+<a id="adr-043"></a>
+
+## ADR-043: Bot permissions: Send Messages and a `bot_can_send` hint
+
+- **Decision:**
+  - `BOT_INVITE_PERMISSIONS` (`src/lib/discord-invite.ts`) is now **3072**: View
+    Channels (`1 << 10` = 1024) plus Send Messages (`1 << 11` = 2048). Nothing
+    else: no Manage \*, no Administrator, no `applications.commands`. This
+    supersedes the `permissions=1024` of ADR-029.
+  - Changing the URL does **not** change servers the bot is already in. The
+    Overview install panel lists both permissions, and the `/automations`
+    permissions panel says that an existing install must re-open the invite link
+    and authorize it, or the NEXUS bot role must get Send Messages in Server
+    Settings. Channel permission overrides can still deny it per channel.
+  - `discord_channels.bot_can_send` (`BOOLEAN NULL`) is computed on channel sync
+    from the Gateway cache: View Channel and Send Messages through
+    `permissionsFor(me)`; `NULL` when unknown (own member not cached) or not
+    applicable (threads). A guild is re-synced on `GuildRoleUpdate` and on
+    `GuildMemberUpdate` of the bot itself; the 15-minute analytics pass re-syncs
+    every guild and heals a missed event. Intents stay exactly `Guilds` +
+    `GuildMessages`.
+  - The column is a **hint for the rule editor** ("the bot can't post here" /
+    "unknown"). The bot re-checks live before every send (ADR-041).
+- **Consequence:** no permission is requested beyond what the one action needs.
+  Known limits: `guild.members.me` must be in the cache under the `Guilds` intent
+  (not yet checked against live Discord); role-update bursts trigger one re-sync
+  each, with no debounce.
+
+<a id="adr-044"></a>
+
+## ADR-044: Automations web: access, validation, limits and tests
+
+- **Decision:**
+  - Routes `/automations` (how rules work, the permissions panel, the rule list
+    and the 50 latest executions), `/automations/new` and
+    `/automations/[id]/edit`, with loading and error states. `/automations` is
+    `available` in the nav; nested pages keep the section title in the header.
+  - **Access:** `requireUser()` in every page and server action, the community
+    only from `getActiveCommunity(userId)` (never from the client), and only the
+    roles `OWNER` and `ADMIN` may view or manage; others see a "not allowed"
+    state. Every rule or execution read or write is scoped by `{ id, communityId }`,
+    so another community's id is "not found". With the bot not installed the page
+    reuses the install panel.
+  - **Validation:** the form and the server action share `ruleInputSchema`. Both
+    channel ids must be non-deleted `discord_channels` rows of the active
+    community and the action channel type must be 0 or 5; free-typed ids are never
+    accepted, and with no known channels the page asks the user to start the bot.
+    The rule name is unique per community (a friendly error, which also stops a
+    double submit). At most 25 rules per community.
+  - Shortcut: the 25-rule cap is count-then-create, so a race can overshoot it by
+    one or two. It is a guard rail, not a quota.
+  - The history shows status, recorded count and attempts, with the text for the
+    error **code**; the stored `error_message` is never displayed. The Discord
+    message id is plain text (no link). Delete asks for a second confirmation and
+    removes the rule's executions with it (cascade).
+  - Tests: unit tests with Discord mocked (`tests/bot/automation-*.test.ts` plus
+    server, feature and page tests) and two integration suites for a disposable
+    PostgreSQL (ADR-038): `tests/integration/automation-evaluator.int.test.ts`
+    (the bot's SQL) and `tests/integration/automations-web.int.test.ts` (web
+    mutations and queries).
+- **Consequence:** the web never sends to Discord; it only edits rules and
+  resolves uncertain executions. Real Discord behaviour is untested until the
+  manual run recorded in [PROGRESS.md](PROGRESS.md) (Phase 5).
