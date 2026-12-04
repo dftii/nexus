@@ -612,8 +612,9 @@ day }`. The `session` callback builds the session from scratch from three
   compromised bot token can do little more than read metadata of visible channels.
   If a later phase needs more (for example moderation), the permissions integer
   changes in one place and existing installs must re-authorize.
-  **Updated in Phase 5:** the integer is now 3072 (View Channels + Send Messages),
-  see [ADR-043](#adr-043).
+  **Updated in Phase 5:** the integer became 3072 (View Channels + Send Messages),
+  see [ADR-043](#adr-043). **Updated in Phase 7:** it is now 1099511630848 (adds
+  Moderate Members), see [ADR-051](#adr-051).
 
 <a id="adr-030"></a>
 
@@ -1001,10 +1002,12 @@ RETURNING id`; no row means another evaluator owns it. So there is at most
 ## ADR-043: Bot permissions: Send Messages and a `bot_can_send` hint
 
 - **Decision:**
-  - `BOT_INVITE_PERMISSIONS` (`src/lib/discord-invite.ts`) is now **3072**: View
-    Channels (`1 << 10` = 1024) plus Send Messages (`1 << 11` = 2048). Nothing
-    else: no Manage \*, no Administrator, no `applications.commands`. This
-    supersedes the `permissions=1024` of ADR-029.
+  - `BOT_INVITE_PERMISSIONS` (`src/lib/discord-invite.ts`) became **3072** in
+    Phase 5: View Channels (`1 << 10` = 1024) plus Send Messages (`1 << 11` =
+    2048). Nothing else: no Manage \*, no Administrator, no
+    `applications.commands`. This superseded the `permissions=1024` of ADR-029.
+    **Phase 7 superseded this value** with 1099511630848 (Moderate Members
+    added, ADR-051); the reasoning about re-authorization below still applies.
   - Changing the URL does **not** change servers the bot is already in. The
     Overview install panel lists both permissions, and the `/automations`
     permissions panel says that an existing install must re-open the invite link
@@ -1220,3 +1223,232 @@ RETURNING id`; no row means another evaluator owns it. So there is at most
   request. Real behaviour is untested until the manual run recorded in
   [PROGRESS.md](PROGRESS.md) (Phase 6). Stored Discord OAuth tokens are still not
   encrypted at rest (unchanged).
+
+<a id="adr-048"></a>
+
+## ADR-048: Moderation cases: one row per request, idempotent by construction
+
+- **Context:** Phase 7 adds warnings, timeouts and timeout removals. The web app
+  and the bot share only the database, a double click or a second moderator must
+  never produce two Discord writes, and the history must not be editable.
+- **Decision:**
+  - **Scope:** three actions only: `WARN` (a recorded case; nothing is sent to
+    Discord and the target is not messaged), `TIMEOUT` (Discord communication
+    timeout, 60 to 2,419,200 seconds) and `TIMEOUT_REMOVE`. No ban, kick, role
+    change or message deletion, no content moderation, no member search (the
+    target is a Discord user id, copied with Developer Mode). A warning still goes
+    through the bot, which fetches the member to confirm membership, so it needs
+    the bot online. The reason is required, sanitized (control and bidi
+    characters removed, one line) and 3 to 512 characters, Discord's limit for an
+    audit-log reason.
+  - **One row per request** in `moderation_cases` (status `PENDING`, `RUNNING`,
+    `SUCCEEDED`, `FAILED`, `UNCERTAIN`). The web transaction inserts the case and
+    its `moderation.<action>.requested` audit event together.
+  - **Idempotency:** the form generates a UUID `request_id`;
+    `UNIQUE (community_id, request_id)` turns a double submit into the same case
+    (the unique violation returns the existing case as success). A partial unique
+    index `moderation_cases_one_active_per_target` on `(community_id,
+target_discord_id)` where status is `PENDING` or `RUNNING` and the action is
+    not `WARN` allows one in-flight timeout or removal per member: a second one is
+    refused ("a request for this member is already in progress"). Warnings are
+    excluded so they never block each other.
+  - **History is immutable:** a trigger rejects any change to the request fields
+    (community, request id, action, target, reason, duration, moderator snapshot,
+    `created_at`). Only outcome fields change. Cases are never deleted. A
+    `CHECK` repeats the Zod ranges in the database (attempts, reason length,
+    duration present exactly for `TIMEOUT`).
+  - **Moderator snapshot:** the moderator's Discord id and display name are copied
+    onto the case at request time; `moderator_id` can become `NULL` if the user is
+    deleted, the snapshot stays.
+  - **Access** (server-side, community from the session only): `OWNER` and `ADMIN`
+    create requests, resolve `UNCERTAIN` cases and add corrections; `MODERATOR`
+    can view; `MEMBER` is denied. `getActiveCommunity` is the only source of the
+    community, and every query filters by it.
+  - **Request expiry:** a `PENDING` case the bot has not started within 10 minutes
+    fails with `REQUEST_EXPIRED` and is never executed, so a request queued while
+    the bot was offline cannot fire hours later.
+- **Consequence:** correctness rests on database constraints, not on the UI or on
+  a single process. Shortcuts: no pagination beyond 100 pages of 25; no appeal or
+  note workflow beyond the correction event; the target username is only what the
+  bot saw when it fetched the member.
+
+<a id="adr-049"></a>
+
+## ADR-049: Moderation executor: claims, error classification and UNCERTAIN
+
+- **Context:** a Discord write can succeed without the bot hearing about it
+  (timeout, 5xx, process killed). Repeating a timeout is harmless in effect but the
+  record would lie, and the same pattern as automations (ADR-040, ADR-041) fits.
+- **Decision:**
+  - **Where:** the bot process, `createModerationExecutor`, every 5 seconds,
+    single-flight, at most 5 candidates per pass (oldest first), and only started
+    when `DISCORD_GUILD_ALLOWLIST` is non-empty (fails closed). Servers outside the
+    allowlist fail with `GUILD_NOT_ALLOWED`. The adapter is a port over discord.js
+    (`bot/handlers/moderation-discord.ts`), so the flow is tested with fakes.
+  - **Claims are conditional updates** (`updateMany` on the expected status; count
+    0 means someone else has it): `PENDING -> RUNNING` and `FAILED -> RUNNING` for
+    retryable failures, with `attempts + 1`. Overlapping passes, two bot processes
+    or a restart cannot act twice. Retries: only `RATE_LIMITED` and
+    `GUILD_UNAVAILABLE`, at least 30 seconds after the failure, at most 3 attempts.
+    A retry that would collide with a newer in-flight request for the same member
+    (the partial unique index) stays `FAILED`.
+  - **Checks before any write**, each a stable error code: revalidate the row
+    (`INVALID_REQUEST`), guild cached and available, bot has Moderate Members
+    (timeouts only), target is not the bot, member fetched by REST with
+    `force: true` (works without the members intent; a network error there is a
+    retryable `FAILED` because nothing was written), then owner
+    (`TARGET_IS_OWNER`), Administrator (`TARGET_IS_ADMIN`) and role hierarchy
+    (`ROLE_HIERARCHY`: the bot's highest role must be strictly above the
+    member's), mirroring what Discord enforces.
+  - **The write:** `timeout_until` is stored on the case **before** the PATCH, then
+    `disableCommunicationUntil(until, reason)`; removal on a member who is not
+    timed out succeeds with outcome `already_not_timed_out` and sends nothing;
+    otherwise `timeout(null, reason)`. The Discord audit-log reason is `NEXUS case
+<id>: <reason>` (512 characters), linking Discord's log back to the case.
+  - **Classification of a write:** 429 or a rate-limit rejection is `FAILED`
+    `RATE_LIMITED` (retryable); 403 or codes 50013 and 50001 is
+    `MISSING_PERMISSIONS`; 404 or code 10007 is `MEMBER_NOT_FOUND`; any other 4xx
+    is `DISCORD_ERROR`; a 5xx or no response at all is `UNCERTAIN`
+    `UNCONFIRMED`, never retried automatically. A read failure is always `FAILED`.
+    Raw Discord responses are never stored, only the stable code and its fixed
+    message.
+  - **Restart recovery:** a case `RUNNING` and untouched for 2 minutes belonged to
+    a dead process and may have written: it becomes `UNCERTAIN` `INTERRUPTED`
+    (conditional on the same staleness, so a live process is not clobbered). A
+    `PENDING` case simply continues.
+  - **Completion** is a conditional update `RUNNING -> final` plus the audit event
+    (`moderation.case.succeeded|failed|uncertain`, actor BOT, correlation id = case
+    id) in one transaction, so a status never lacks its event.
+  - **Reconciliation of `UNCERTAIN`:** (1) the bot reads the member once
+    (read-only; never re-executes). A timeout counts as applied when
+    `communication_disabled_until` is within 1 second of the stored
+    `timeout_until` (no stored value: cannot verify), a removal when the member is
+    not timed out. Applied makes the case `SUCCEEDED`; otherwise it stays
+    `UNCERTAIN` and `verified_at` is set. Either way a `moderation.case.verified`
+    event records it. (2) An owner or administrator chooses **Applied**
+    (`SUCCEEDED`) or **Not applied** (`FAILED`, not retryable) with a conditional
+    update on `status = UNCERTAIN AND resolved_at IS NULL`, so two people cannot
+    both decide; a `moderation.case.resolved` event records it. After "Not applied"
+    they can submit a new request.
+  - **Logging:** case id, community id, action, status, attempts, error code. Never
+    the reason, the target's username, message content or tokens; database errors
+    are logged by name and code only.
+- **Consequence:** the worst outcome of a crash or a lost response is a case that
+  says "unconfirmed" until it is verified or a person decides, never a duplicate
+  or a false success. Known limits: a verified "not applied" with a stored
+  `timeout_until` still waits for a human; the 1 second tolerance assumes Discord
+  rounds timestamps; none of this has run against a real server.
+
+<a id="adr-050"></a>
+
+## ADR-050: NEXUS audit trail: append-only, separate from Discord's Audit Log
+
+- **Decision:**
+  - **What:** `audit_events` records what happened **inside NEXUS**: who
+    (`USER` with a Discord id and display-name snapshot, or the `BOT`), which
+    community, a dotted action name, the entity (type and id), an optional
+    correlation id (the case id for everything about one case) and a small JSON
+    `metadata`. `src/lib/audit.ts` owns `AUDIT_ACTIONS` and `auditEventData`
+    (scalar values only, at most 20 keys, strings at most 512 characters); both
+    processes insert through it so the rules live in one place.
+  - **Actions:** `moderation.warn.requested`, `moderation.timeout.requested`,
+    `moderation.timeout_remove.requested`, `moderation.case.succeeded`,
+    `moderation.case.failed`, `moderation.case.uncertain`,
+    `moderation.case.verified`, `moderation.case.resolved`,
+    `moderation.case.corrected`, `xp.settings.updated` (with the previous values),
+    `automation.rule.created`, `automation.rule.updated`,
+    `automation.rule.enabled`, `automation.rule.disabled`,
+    `automation.rule.deleted`, `automation.execution.resolved` and
+    `community.connected` (only when a community, a membership or a role actually
+    changed). Automation events never include the rule's message text.
+  - **Same transaction:** every audited change writes its event in the transaction
+    that makes the change (`recordAudit(input, tx)`), so a change cannot exist
+    without its event or the reverse.
+  - **Append-only in the database:** a trigger rejects `UPDATE` and `DELETE` on
+    `audit_events`. Corrections are **new events** (`moderation.case.corrected`
+    carries a sanitized note); history is never rewritten. `actor_user_id` has no
+    foreign key and the actor is a snapshot, so deleting a user cannot alter past
+    events.
+  - **Not Discord's Audit Log:** NEXUS does not read it. There is no View Audit
+    Log permission and no `GuildModeration` intent, so kicks, bans, role edits and
+    timeouts made directly in Discord or by another bot (for example dfti.security)
+    are **not** in the trail. When NEXUS applies a timeout it writes `NEXUS case
+<id>: <reason>` as the Discord audit-log reason, so the two logs can be
+    matched by hand.
+  - **Read side:** `/moderation/audit` (OWNER, ADMIN and MODERATOR of the active
+    community), filters by action, actor, entity and UTC date, 25 per page up to
+    page 200; the URL is validated and anything invalid falls back to no filter.
+- **Consequence and limits:** a community that has audit events cannot be removed
+  by cascade (NEXUS never deletes communities). `TRUNCATE` is not blocked by a row
+  trigger (the integration tests use it), and a database superuser can drop the
+  trigger or edit the table, so the trail is protected against application bugs
+  and ordinary access, **not** against someone who owns the database. There is no
+  retention, hash chain, signing or export. Reasons and correction notes are
+  shown to everyone allowed to view the trail, so they must not hold secrets.
+
+<a id="adr-051"></a>
+
+## ADR-051: Bot permission Moderate Members, role hierarchy and unchanged intents
+
+- **Decision:**
+  - `BOT_INVITE_PERMISSIONS` is now **1099511630848** = View Channel
+    (`1 << 10`) | Send Messages (`1 << 11`) | Moderate Members (`1 << 40`),
+    composed from `PermissionFlagsBits` of `discord-api-types/v10` (a bigint,
+    serialized as a decimal string because bit 40 exceeds 32 bits).
+    `discord-api-types` is now a direct dependency pinned at 0.38.57, the version
+    discord.js 14.27.0 already installs. It supersedes the 3072 of ADR-043.
+    Nothing else is requested: no Administrator, no Manage \*, no Kick or Ban, no
+    View Audit Log, no `applications.commands`.
+  - **Re-authorization:** changing the link does not change servers that already
+    have the bot. An administrator re-opens the invite link and authorizes it
+    (`/automations` has a **Re-authorize the bot** button and the Overview an **Invite bot** link), or gives the NEXUS bot
+    role **Moderate Members** in Server Settings -> Roles. Until then timeouts
+    fail with `MISSING_PERMISSIONS` and warnings still work.
+  - **Role hierarchy:** Discord only lets the bot time out a member whose highest
+    role is below the bot's highest role, and never the server owner or a member
+    with Administrator. The bot checks this first and fails with `ROLE_HIERARCHY`,
+    `TARGET_IS_OWNER` or `TARGET_IS_ADMIN` instead of waiting for Discord to
+    refuse. The UI tells the administrator to drag the bot's role above the
+    members it must time out.
+  - **Intents unchanged:** `Guilds` and `GuildMessages` only. No `GuildMembers`
+    (the target is fetched by REST), no `MessageContent`, no `GuildPresences`, no
+    `GuildModeration` (ADR-050).
+  - UI copy and tests that said "3072" or "View Channels + Send Messages only" were
+    updated to the new value. Historical records (ADR-029, ADR-043, PROGRESS
+    Phase 5 and 6) keep 3072 and say it was superseded.
+- **Consequence:** a compromised bot token can now also time out members below its
+  role, which is the smallest permission that does the feature. Keep the bot role
+  as low as possible while above the members to be moderated. Not verified against
+  live Discord: the permission list shown on Discord's authorize page and the
+  hierarchy refusals.
+
+<a id="adr-052"></a>
+
+## ADR-052: Next.js 16.5.0 security upgrade and the remaining advisory
+
+- **Context:** a dependency preflight before Phase 7 found published advisories.
+  Checks (typecheck, lint, 730 tests, build) passed before and after the upgrade.
+- **Decision:**
+  - `next` and `eslint-config-next` go from 16.4.3 to **16.5.0**, the latest stable
+    16.x. Advisories fixed in 16.4.5 or later: GHSA-pc58-hwjq-p385,
+    GHSA-mfr8-8qww-v76h, GHSA-vc7v-qv4w-wrv8, GHSA-7qx7-33qx-rqx2,
+    GHSA-f3mh-rxg3-f5g2, GHSA-rhh4-g77r-r9qj and GHSA-vvgp-ww4w-46vf.
+    GHSA-pc58-hwjq-p385 (a response from a fetch forwarded to several clients can
+    leak across them) does not describe a pattern NEXUS has: no route handler or
+    middleware returns a fetched `Response`. It was upgraded anyway.
+  - Transitive fixes through `npm audit fix`: `ws` to 8.23.1 (GHSA-37g9-w4hg-h9qr),
+    `cross-spawn` to 7.1.2 (GHSA-ghv9-86vm-4v8m), and `minimatch` and
+    `typescript-eslint` packages.
+  - **Remaining, left on purpose:** `effect` 3.20.0, pinned by `@prisma/config`
+    7.10.1 (GHSA-7589-6fvf-x4pw, a ReDoS in `Schema.TemplateLiteral`). It runs only
+    in the Prisma CLI at development time, NEXUS does not use that schema helper
+    at runtime, and the only fix `npm audit` offers is downgrading to Prisma 6, a
+    breaking change. Prisma stays on 7.10.1 (ADR-005); the only newer line, 8.0.0,
+    is still a release candidate. Re-check when a stable Prisma 8 or a Prisma 7
+    patch bumps `effect`.
+  - ADR-004's note about `eslint-config-next@16.4.3` is historical; the pin is now
+    16.5.0 with the same TypeScript 6 and ESLint 9 constraints.
+- **Consequence:** `npm audit` still lists one moderate finding (dev tooling). The
+  Next.js behaviour of the app was not exercised beyond the automated checks and
+  the build; a quick manual pass through the pages after the upgrade is part of the
+  Phase 7 live check.

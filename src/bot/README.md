@@ -17,11 +17,14 @@ What it does, and nothing more:
    channel (see [Analytics maintenance](#analytics-maintenance-phase-4)).
 5. Evaluates the automation rules created in the web app and, when one fires,
    posts its fixed text in the chosen channel (see
-   [Automations](#automations-phase-5)). This is the only thing the bot writes to
-   Discord.
+   [Automations](#automations-phase-5)).
 6. When a community has turned XP on, awards XP for the messages it stores, in the
    same database transaction as the message row (see
    [XP and leaderboards](#xp-and-leaderboards-phase-6)).
+7. Executes the moderation requests queued in the web app: warnings (recorded
+   only) and member timeouts and timeout removals (see
+   [Moderation](#moderation-phase-7)). Automation posts and member timeouts are
+   the only things the bot writes to Discord.
 
 The web app reads those rows to show the bot status and the activity numbers on
 the Overview and `/analytics`. It never talks to the bot directly: the database is
@@ -41,6 +44,8 @@ handlers/            thin: map discord.js objects to ids and delegate
    |                   (+ role / own-member updates -> resync, bot_can_send)
    |   automation-discord.ts  discord.js adapters for the evaluator:
    |                   send (classify errors), cache-only channel checks
+   |   moderation-discord.ts  discord.js adapter for the moderation executor:
+   |                   cache reads, one REST member fetch, the timeout write
    v
 services/            no discord.js imports; talk to a narrow BotRepository
    |   allowlist       parse and apply DISCORD_GUILD_ALLOWLIST (fail closed)
@@ -57,6 +62,8 @@ services/            no discord.js imports; talk to a narrow BotRepository
    |   channel-sync    channel and thread names into discord_channels
    |   automation-evaluator   60-second rule evaluation, claim, send, record
    |   automation-repository  the SQL of the evaluator (claim, transitions)
+   |   moderation-executor    5-second case execution, checks, verification
+   |   moderation-repository  the SQL of the executor (claims, completions)
    |   xp              pure XP awarding rules (computeXpAwards, no I/O)
    |   repository      the only code that talks to Prisma (insertMessageEvents
    |                   inserts the events and awards XP in one transaction)
@@ -331,6 +338,90 @@ nothing for periods when the bot was off or not installed, and no backfill.
 Deleted messages keep their XP (deletions are not collected). The username updates
 only when the member next earns XP. No role rewards.
 
+## Moderation (Phase 7)
+
+The web app (`/moderation`, owners and administrators) writes a `moderation_cases`
+row with status `PENDING`; the bot executes it. The two processes share only the
+database. The executor is `src/bot/services/moderation-executor.ts` (the flow, with
+injected ports), `moderation-repository.ts` (all SQL) and
+`handlers/moderation-discord.ts` (the discord.js adapter). Decisions: ADR-048 to
+ADR-051; the whole design is in
+[docs/ARCHITECTURE.md](../../docs/ARCHITECTURE.md#moderation-and-audit-trail).
+
+**What it can do (and nothing else):** record a **warning**, apply a **timeout**
+(60 seconds to 28 days) and **remove a timeout**. No ban, kick, role change or
+message deletion, no content moderation, no direct message to the target, no member
+search (the web form takes a Discord user id; copy it with Developer Mode). A
+warning writes nothing to Discord, but the bot still fetches the member to confirm
+the user is in the server, so **warnings need the bot online**.
+
+**Schedule.** Every 5 seconds, one pass at a time, at most 5 candidates per pass,
+oldest first. It starts only when `DISCORD_GUILD_ALLOWLIST` is non-empty (otherwise
+nothing moderation-related runs, like everything else). Shutdown waits for the pass
+in flight so an outcome is recorded before the client is destroyed.
+
+**Per case:**
+
+1. A `PENDING` case older than 10 minutes fails with `REQUEST_EXPIRED` and is never
+   executed (the bot was offline). A server outside the allowlist fails with
+   `GUILD_NOT_ALLOWED`.
+2. Claim: `PENDING -> RUNNING` with a conditional update (`attempts + 1`). If the
+   count is 0 someone else has it and the bot does nothing. Retryable `FAILED`
+   cases are claimed the same way, at least 30 seconds after the failure and below
+   3 attempts.
+3. Checks, before any Discord write: the saved row validates again
+   (`INVALID_REQUEST`); the guild is cached and available (`GUILD_UNAVAILABLE`,
+   retryable); for timeouts the bot has **Moderate Members** (`MISSING_PERMISSIONS`);
+   the target is not the bot (`TARGET_IS_BOT_SELF`); the member is fetched by REST
+   with `force: true`, which needs **no members intent** (`MEMBER_NOT_FOUND`; a
+   network error here is a retryable `FAILED` because nothing was written); the
+   member is not the server owner (`TARGET_IS_OWNER`) or an Administrator
+   (`TARGET_IS_ADMIN`); the bot's highest role is strictly above the member's
+   (`ROLE_HIERARCHY`).
+4. Action. `WARN`: `SUCCEEDED`, with the username the bot saw. `TIMEOUT`:
+   `timeout_until = now + duration` is stored on the case **before** the request,
+   then `disableCommunicationUntil`. `TIMEOUT_REMOVE`: if the member is not timed out
+   it succeeds with outcome `already_not_timed_out` and sends nothing, otherwise
+   `timeout(null)`. The reason sent to Discord's audit log is
+   `NEXUS case <case id>: <reason>`, cut at 512 characters.
+5. Result: 429 or a rate-limit rejection is `FAILED` `RATE_LIMITED` (retryable);
+   403 or Discord codes 50013 and 50001 is `MISSING_PERMISSIONS`; 404 or code 10007
+   is `MEMBER_NOT_FOUND`; any other 4xx is `DISCORD_ERROR`; a **5xx or no response**
+   is `UNCERTAIN` `UNCONFIRMED` and is **never retried**. The case stores only the
+   stable code and its fixed message, never a raw Discord response.
+6. The final status and its audit event (`moderation.case.succeeded`, `.failed` or
+   `.uncertain`, actor BOT) commit in one transaction.
+
+**Restart.** A `PENDING` case simply continues. A case `RUNNING` and not updated for
+2 minutes belonged to a process that died: it becomes `UNCERTAIN` `INTERRUPTED`,
+because the request may or may not have reached Discord.
+
+**`UNCERTAIN` cases are never re-executed.** For an unresolved `UNCERTAIN` timeout
+or removal the bot reads the member **once** (read-only): a timeout counts as
+applied if `communication_disabled_until` is within 1 second of the stored
+`timeout_until` (without a stored value it cannot verify), a removal if the member is
+no longer timed out. Applied makes the case `SUCCEEDED`; anything else leaves it
+`UNCERTAIN` with `verified_at` set. Both write `moderation.case.verified`. An owner
+or administrator then chooses **Applied** or **Not applied** on the case page
+(`moderation.case.resolved`); after "Not applied" they can submit a new request.
+Cases and the audit trail are never edited: a correction is a new audit event.
+
+**Permissions and hierarchy.** Timeouts need **Moderate Members**, which the invite
+link now includes (`permissions=1099511630848`, see
+[Invite with the needed permissions](#invite-with-the-needed-permissions)). The
+bot's role must be **above** the highest role of the member it moderates (Server
+Settings -> Roles, drag the NEXUS role up), and neither the server owner nor members
+with Administrator can be timed out. The Gateway intents are unchanged (see
+[Intents and why](#intents-and-why)). The bot does not read Discord's Audit Log (no
+View Audit Log permission, no `GuildModeration` intent): the NEXUS audit trail only
+contains what NEXUS did, not actions taken directly in Discord.
+
+**Logs** (JSON lines): `moderation_case_finished` (case id, community id, action,
+status, error code, attempts), `moderation_case_verified`, `moderation_run_finished`
+(only when something happened), `moderation_case_error` (error name and code only)
+and `moderation_stop_timeout`. They never contain the reason, the target's
+username, message content or tokens.
+
 ## Intents and why
 
 Exactly two, in `client.ts`:
@@ -340,9 +431,12 @@ Exactly two, in `client.ts`:
 - `GuildMessages`: `messageCreate` events.
 
 Not requested, on purpose: `MessageContent`, `GuildMembers`, `GuildPresences`
-(privileged intents, not needed; sending a message needs no intent, only the
+(privileged intents, not needed) and `GuildModeration` (not needed; sending a message needs no intent, only the
 Send Messages permission). Phase 6 changed neither the intents nor the invite
-permissions: the author's username arrives with the message event itself. Without `MessageContent` Discord does not send
+permissions: the author's username arrives with the message event itself. Phase 7
+changed the permissions (Moderate Members, see below) but **not the intents**: the
+moderation executor reads the target by REST and needs neither `GuildMembers` nor
+`GuildModeration`. Without `MessageContent` Discord does not send
 the text of ordinary messages to the bot at all, which backs the privacy rule
 below. The message cache is disabled: messages are processed as they arrive and
 never retained.
@@ -379,6 +473,14 @@ rule and UTC day with status, attempts, the trigger count, the target channel id
 the posted message id and an error code). Message content that users send is still
 never read or stored.
 
+Phase 7 adds `moderation_cases` (one row per moderation request: written by the web,
+outcome written by the bot) and `audit_events` (NEXUS's append-only audit trail,
+written by both). A case holds the target's Discord id, the reason the moderator
+typed, the requested duration, a snapshot of the moderator's Discord id and name,
+the status and error code, and the username the bot saw when it fetched the member.
+It never holds a raw Discord response. Audit events hold action, actor, entity and
+a few scalar metadata fields (never an automation's message text).
+
 Phase 6 adds three tables, none of them message content:
 `community_engagement_settings` (written by the web: XP on/off, XP per message,
 cooldown, daily cap, `enabled_at`), `community_member_experience` (written by the
@@ -393,7 +495,8 @@ XP while XP was on. `message_events` itself still has no username.
 - Profile data beyond the author's Discord username (no display name, avatar or
   member object), and the username only for communities with XP on.
 - Mentions, reactions, edits, deletions.
-- Member lists, roles, presences, voice activity.
+- Member lists, roles, presences, voice activity. (Moderation fetches **one**
+  member by id on request and keeps only the username; it never lists members.)
 - **History before installation**: only messages created while the bot is
   running are seen. Messages sent while it is off are never recorded.
 - Direct messages, bot authors, webhooks and system messages (ignored).
@@ -422,26 +525,34 @@ DISCORD_GUILD_ALLOWLIST=123456789012345678
 A server also needs a NEXUS community: sign in to the web app and select the
 server first. The bot never creates communities.
 
-## Invite with minimal permissions
+## Invite with the needed permissions
 
 On the Overview of a community whose bot is not installed, **Invite bot** opens:
 
 ```
-https://discord.com/oauth2/authorize?client_id=<AUTH_DISCORD_ID>&scope=bot&permissions=3072&guild_id=<server id>&disable_guild_select=true
+https://discord.com/oauth2/authorize?client_id=<AUTH_DISCORD_ID>&scope=bot&permissions=1099511630848&guild_id=<server id>&disable_guild_select=true
 ```
 
 - `scope=bot` only (no `applications.commands`).
-- `permissions=3072` is **View Channels** (bit `1 << 10` = 1024) plus **Send
-  Messages** (bit `1 << 11` = 2048) and nothing else: no Manage \*, no
-  Administrator. The Gateway only delivers message events for channels the bot can
+- `permissions=1099511630848` is **View Channels** (bit `1 << 10` = 1024) plus
+  **Send Messages** (`1 << 11` = 2048) plus **Moderate Members** (`1 << 40`), taken
+  from `PermissionFlagsBits` of `discord-api-types` (a bigint: bit 40 does not fit
+  in 32 bits) and nothing else: no Manage \*, no Administrator, no Kick or Ban, no
+  View Audit Log. The Gateway only delivers message events for channels the bot can
   see; Send Messages is used only by automation rules, and those messages never
-  mention anyone. Until Phase 4 the value was 1024.
+  mention anyone; Moderate Members is used only to time members out.
+- History of the value: 1024 until Phase 4, 3072 (View Channels + Send Messages) in
+  Phases 5 and 6, 1099511630848 since Phase 7.
 - The link pre-selects the server and locks the picker. It contains no secret.
-- **Servers that already have the bot do not gain Send Messages** because the link
-  changed. To enable automations there, either open the invite link again
-  (`/automations` has a **Re-authorize the bot** button) and authorize it, or give
-  the NEXUS bot role Send Messages in Server Settings -> Roles. A channel
-  permission override can still deny it per channel.
+- **Servers that already have the bot do not gain Moderate Members** because the
+  link changed (nor Send Messages, if they installed it before Phase 5). To enable
+  moderation there, either open the invite link again (`/automations` has a
+  **Re-authorize the bot** button) and authorize it, or give the NEXUS bot role
+  **Moderate Members** in Server Settings -> Roles. Until then timeouts fail with
+  `MISSING_PERMISSIONS`; warnings still work. A channel permission override can
+  still deny Send Messages per channel.
+- For a timeout to work the bot's role must also sit **above** the target's highest
+  role in that same Roles list.
 
 Opening or approving the link does not mark anything as installed. Installation
 is confirmed by the bot itself when it sees the server on the Gateway.
@@ -463,29 +574,33 @@ observe a clean Ctrl+C shutdown.)
 
 JSON lines on stdout, one object per line (`level`, `event`, fields):
 
-| Event                             | When                                                                                      |
-| --------------------------------- | ----------------------------------------------------------------------------------------- |
-| `bot_starting`                    | Configuration is valid; lists the allowlisted server ids.                                 |
-| `gateway_ready`                   | Logged in; `guilds` = servers the bot is in.                                              |
-| `reconcile_done`                  | After `ready`: `present`, `newlyConnected`, `absent`, `cleared`, `ignoredGuilds`.         |
-| `bot_connected`                   | Installation confirmed for a server (`firstConnection: true` the first time).             |
-| `ingest_flush`                    | A batch was written: `stored`, `skipped` (duplicates) and `rejected` (counts per reason). |
-| `bot_disconnected`                | The bot was removed from a server (`cleared: true`).                                      |
-| `analytics_run_started`           | A maintenance pass begins; `communities` = how many it will visit.                        |
-| `analytics_run_finished`          | The pass ended: `communities`, `failed`, `daysAggregated`, `rowsDeleted`, `durationMs`.   |
-| `analytics_community_failed`      | One community's aggregation or retention threw (`stage`); the others continue.            |
-| `retention_purged`                | Raw events were deleted for a community (`deleted`).                                      |
-| `retention_skipped`               | Verification failed (`reason`, `mismatchedDays`, `missingAggregates`); nothing deleted.   |
-| `channels_synced`                 | A guild's channel labels were upserted (`channels` = how many).                           |
-| `channel_sync_failed` and similar | Channel metadata could not be written; counts and analytics are unaffected.               |
-| `automation_run_started`          | An evaluator pass begins; `communities` and `rules` it will visit.                        |
-| `automation_run_finished`         | The pass ended: `succeeded`, `failed`, `uncertain`, `errors`, `durationMs`.               |
-| `automation_executed`             | A rule was sent or failed: `ruleId`, `communityId`, `status`, `errorCode`, `attempts`.    |
-| `automation_rule_invalid`         | A rule's saved config fails validation; skipped, nothing sent (`ruleId`, `communityId`).  |
-| `automation_rule_failed`          | Evaluating one rule threw (usually the database); the others continue, retried next pass. |
-| `automation_stop_timeout`         | Shutdown gave up waiting for the pass in flight.                                          |
-| `xp_settings_invalid`             | A community's XP settings are out of range or lack `enabled_at`; no XP (`communityId`).   |
-| `shutdown_started` / `_complete`  | Graceful shutdown.                                                                        |
+| Event                             | When                                                                                                     |
+| --------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `bot_starting`                    | Configuration is valid; lists the allowlisted server ids.                                                |
+| `gateway_ready`                   | Logged in; `guilds` = servers the bot is in.                                                             |
+| `reconcile_done`                  | After `ready`: `present`, `newlyConnected`, `absent`, `cleared`, `ignoredGuilds`.                        |
+| `bot_connected`                   | Installation confirmed for a server (`firstConnection: true` the first time).                            |
+| `ingest_flush`                    | A batch was written: `stored`, `skipped` (duplicates) and `rejected` (counts per reason).                |
+| `bot_disconnected`                | The bot was removed from a server (`cleared: true`).                                                     |
+| `analytics_run_started`           | A maintenance pass begins; `communities` = how many it will visit.                                       |
+| `analytics_run_finished`          | The pass ended: `communities`, `failed`, `daysAggregated`, `rowsDeleted`, `durationMs`.                  |
+| `analytics_community_failed`      | One community's aggregation or retention threw (`stage`); the others continue.                           |
+| `retention_purged`                | Raw events were deleted for a community (`deleted`).                                                     |
+| `retention_skipped`               | Verification failed (`reason`, `mismatchedDays`, `missingAggregates`); nothing deleted.                  |
+| `channels_synced`                 | A guild's channel labels were upserted (`channels` = how many).                                          |
+| `channel_sync_failed` and similar | Channel metadata could not be written; counts and analytics are unaffected.                              |
+| `automation_run_started`          | An evaluator pass begins; `communities` and `rules` it will visit.                                       |
+| `automation_run_finished`         | The pass ended: `succeeded`, `failed`, `uncertain`, `errors`, `durationMs`.                              |
+| `automation_executed`             | A rule was sent or failed: `ruleId`, `communityId`, `status`, `errorCode`, `attempts`.                   |
+| `automation_rule_invalid`         | A rule's saved config fails validation; skipped, nothing sent (`ruleId`, `communityId`).                 |
+| `automation_rule_failed`          | Evaluating one rule threw (usually the database); the others continue, retried next pass.                |
+| `automation_stop_timeout`         | Shutdown gave up waiting for the pass in flight.                                                         |
+| `xp_settings_invalid`             | A community's XP settings are out of range or lack `enabled_at`; no XP (`communityId`).                  |
+| `moderation_case_finished`        | A case reached a final status: `caseId`, `communityId`, `actionType`, `status`, `errorCode`, `attempts`. |
+| `moderation_case_verified`        | An `UNCERTAIN` case was read back: `applied`, `outcome` (no reason, no username).                        |
+| `moderation_run_finished`         | A pass that did something: `processed`, `succeeded`, `failed`, `uncertain`, `verified`, `errors`.        |
+| `moderation_case_error`           | Handling one case threw (usually the database): `errorName`, `errorCode`; retried next pass.             |
+| `shutdown_started` / `_complete`  | Graceful shutdown.                                                                                       |
 
 Heartbeats are logged at `debug` level, which is below the default `info`, so a
 healthy heartbeat is silent. Failures show up as `heartbeat_failed` /
@@ -537,6 +652,23 @@ never writes "offline": the web app derives the status
   re-authorize the invite link or give the NEXUS role Send Messages; also check the
   channel's permission overrides. This failure is not retryable: the day's
   execution stays `FAILED` and the rule is tried again on the next UTC day.
+- **A moderation case stays `PENDING`.** The bot must be running and the server in
+  `DISCORD_GUILD_ALLOWLIST` (the executor does not start with an empty allowlist).
+  After 10 minutes it fails with `REQUEST_EXPIRED` instead of running late.
+- **`MISSING_PERMISSIONS` on a timeout.** The bot lacks Moderate Members:
+  re-authorize with the current invite link or give the NEXUS role the permission.
+  A warning does not need it.
+- **`ROLE_HIERARCHY`.** Move the NEXUS bot role above the member's highest role
+  (Server Settings -> Roles). `TARGET_IS_OWNER` and `TARGET_IS_ADMIN` cannot be
+  worked around: Discord does not allow timing those members out.
+- **`MEMBER_NOT_FOUND`.** The user id is not a member of this server (wrong id, or
+  they left). Check it with Developer Mode -> Copy User ID.
+- **`GUILD_UNAVAILABLE` on a case.** The server is not in the Gateway cache (outage,
+  bot not ready); it is retried 30 s later, at most 3 attempts.
+- **A case is `UNCERTAIN`.** Discord did not confirm, or the bot stopped mid-write.
+  It is never re-executed. Look at the member in Discord; the bot also reads the
+  member back once on its own. Then choose **Applied** or **Not applied** on the
+  case page.
 - **`GUILD_UNAVAILABLE`, `CHANNEL_NOT_FOUND`, `CHANNEL_NOT_IN_COMMUNITY`.** The
   server or channel is not in the bot's Gateway cache (outage, channel deleted, or
   the rule points to a channel of another server). Edit the rule and pick a
@@ -577,8 +709,9 @@ signed in to NEXUS with Discord, and `DISCORD_BOT_TOKEN` in `.env`.
 2. In NEXUS go to `/onboarding` and select CAPTURAS. The Overview shows "Bot not
    installed" and the **Invite bot** button.
 3. Click **Invite bot**, choose nothing (the server is pre-selected), check that
-   the permissions listed are View Channels and Send Messages (nothing else), and
-   authorize. The Overview does not change yet: the link alone confirms nothing.
+   the permissions listed are View Channels, Send Messages and Moderate Members
+   (nothing else; the list was View Channels and Send Messages in Phases 5 and 6),
+   and authorize. The Overview does not change yet: the link alone confirms nothing.
 4. Run `npm run bot:start`. Expect `bot_starting`, `gateway_ready`,
    `reconcile_done` and `bot_connected` in the logs.
 5. Within 30 s the Overview shows **Bot online**, "Installed (collecting since)"
@@ -614,8 +747,9 @@ bot is started by you, never by an agent.
    client.
 2. Give the bot Send Messages: open **Re-authorize the bot** on `/automations`
    (or the invite link) and authorize, or give the NEXUS role Send Messages in
-   Server Settings. Check the permissions Discord lists: View Channels and Send
-   Messages only.
+   Server Settings. Check the permissions Discord lists: View Channels, Send
+   Messages and Moderate Members (Moderate Members only since Phase 7; it was
+   View Channels and Send Messages when this plan was written for Phase 5).
 3. Start the web (`npm run dev`) and, in another terminal, the bot
    (`npm run bot:start`). Expect `automation_run_started` about once a minute.
 4. In `/automations` create a rule with a threshold of 1 to 3, the text you want and
@@ -676,3 +810,53 @@ is OWNER or ADMIN of the CAPTURAS community in NEXUS.
 Not provokable by hand: a rolled-back batch and two bot processes at once (both
 covered by the integration tests). The 7- and 30-day windows move at 00:00 UTC; to
 see that, check the 7-day figure again after the next UTC midnight.
+
+### Moderation (Phase 7)
+
+CAPTURAS only. **Never use the friends' server ("Gestión de Protocolos Nacionales")**:
+it already has its own moderation bot (dfti.security). Use a test account that is a
+member of CAPTURAS (a second account, never your main one or the server owner). The
+bot is started by you, never by an agent. Nothing here has been run against real
+Discord yet; record the results in [docs/PROGRESS.md](../../docs/PROGRESS.md).
+
+1. **Permissions.** Update the bot's permissions: re-invite with the new link from
+   the dashboard (Discord lists View Channels, Send Messages and Moderate Members),
+   or in Server Settings -> Roles -> the NEXUS role, turn on **Moderate Members**.
+   Then drag the NEXUS role **above** the test member's highest role.
+2. **Start.** `npm run db:deploy` if the migration `20261204120000_moderation` is
+   not applied on this machine, then restart `npm run dev` and, in another terminal,
+   `npm run bot:start` (both need the new Prisma client). Make sure CAPTURAS is in
+   `DISCORD_GUILD_ALLOWLIST`.
+3. **Warning.** In `/moderation`, as owner or administrator, choose Warning, paste
+   the test account's user id (Developer Mode -> right-click -> Copy User ID), write
+   a reason, submit. Within about 5 seconds the case is `SUCCEEDED` and shows the
+   member's username.
+4. **Records.** The warning is in the case list, in its case detail and in
+   `/moderation/audit` (`moderation.warn.requested`, then
+   `moderation.case.succeeded` by the NEXUS bot).
+5. **Timeout.** Request a 60 second timeout on the test user. The form asks for a
+   second confirmation that repeats target, duration and reason; confirm.
+6. **Check in Discord.** The member shows the timeout icon and cannot send messages;
+   Server Settings -> Audit Log shows the entry with `NEXUS case <id>: <reason>`.
+7. **Remove it.** Request a timeout removal for the same member (if the 60 seconds
+   have already passed, the case succeeds with nothing to remove).
+8. **Check in Discord.** The member can write again.
+9. **Hierarchy.** Target a member whose highest role is above the bot's (or give the
+   test member a role above the NEXUS role): the case fails with `ROLE_HIERARCHY`.
+10. **Permission.** Turn Moderate Members off on the NEXUS role and request a
+    timeout: it fails with `MISSING_PERMISSIONS`. Turn it back on.
+11. **Failures.** The failed cases show their error in the list and in the detail,
+    and `/moderation/audit` has `moderation.case.failed` for each.
+12. **Idempotency.** Double-click the submit button (or submit twice quickly): one
+    case. Stop the bot, request a timeout for a member, then request another for the
+    same member while the first is still pending: the second is refused ("a request
+    for this member is already in progress"), and with the bot running again only one
+    Discord action happens.
+13. **Logs.** In the bot terminal there is no reason text, no username, no message
+    content and no token: only case ids, community ids, action, status and error
+    codes.
+
+Optional: stop the bot (Ctrl+C) while a request is pending, wait more than 10
+minutes, start it again: the case is `FAILED` with `REQUEST_EXPIRED`. An `UNCERTAIN`
+case is hard to provoke by hand; its verification and the **Applied** / **Not
+applied** buttons are covered by the integration tests with a fake Discord.

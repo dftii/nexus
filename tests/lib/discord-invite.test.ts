@@ -12,12 +12,15 @@ describe("buildBotInviteUrl", () => {
   it("builds the exact authorize URL with minimal permissions", () => {
     const url = buildBotInviteUrl({ clientId: CLIENT, guildId: GUILD });
     expect(url).toBe(
-      `https://discord.com/oauth2/authorize?client_id=${CLIENT}&scope=bot&permissions=3072&guild_id=${GUILD}&disable_guild_select=true`,
+      `https://discord.com/oauth2/authorize?client_id=${CLIENT}&scope=bot&permissions=1099511630848&guild_id=${GUILD}&disable_guild_select=true`,
     );
   });
 
-  it("requests only View Channels + Send Messages (3072) and only the bot scope", () => {
-    expect(BOT_INVITE_PERMISSIONS).toBe((1 << 10) | (1 << 11));
+  it("requests only View Channels + Send Messages + Moderate Members and only the bot scope", () => {
+    // 1024 + 2048 + 2^40; bit 40 does not fit 32-bit shifts, hence BigInt.
+    expect(BOT_INVITE_PERMISSIONS).toBe(
+      (1n << 10n) | (1n << 11n) | (1n << 40n),
+    );
     const url = new URL(
       buildBotInviteUrl({ clientId: CLIENT, guildId: GUILD }) ?? "",
     );
@@ -28,7 +31,7 @@ describe("buildBotInviteUrl", () => {
     expect(url.searchParams.get("scope")).not.toContain(
       "applications.commands",
     );
-    expect(url.searchParams.get("permissions")).toBe("3072");
+    expect(url.searchParams.get("permissions")).toBe("1099511630848");
     expect(url.searchParams.get("guild_id")).toBe(GUILD);
     expect(url.searchParams.get("disable_guild_select")).toBe("true");
     expect([...url.searchParams.keys()].sort()).toEqual([

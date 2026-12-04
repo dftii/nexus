@@ -88,12 +88,72 @@ describe("selectCommunity", () => {
     expect(ctx.state.memberships[0]?.role).toBe("ADMIN");
   });
 
-  it("is idempotent: selecting twice creates no duplicates", async () => {
+  it("is idempotent: selecting twice creates no duplicates and one audit event", async () => {
     const first = await selectCommunity("user_1", G_OWNED);
     const second = await selectCommunity("user_1", G_OWNED);
     expect(second).toEqual(first);
     expect(ctx.state.communities).toHaveLength(1);
     expect(ctx.state.memberships).toHaveLength(1);
+    expect(ctx.state.auditEvents).toHaveLength(1);
+  });
+
+  it("audits a new connection with the actor snapshot and no secrets", async () => {
+    const result = await selectCommunity("user_1", G_OWNED);
+    if (result.status !== "ok") throw new Error("expected ok");
+    expect(ctx.state.auditEvents).toEqual([
+      expect.objectContaining({
+        communityId: result.communityId,
+        actorType: "USER",
+        actorUserId: "user_1",
+        actorDiscordId: "discord_user_1",
+        action: "community.connected",
+        entityType: "community",
+        entityId: result.communityId,
+        metadata: {
+          guildId: G_OWNED,
+          role: "OWNER",
+          previousRole: null,
+          communityCreated: true,
+        },
+      }),
+    ]);
+  });
+
+  it("audits a second user joining and a role change, but not a plain re-selection", async () => {
+    await selectCommunity("user_1", G_ADMIN);
+    await selectCommunity("user_2", G_ADMIN);
+    expect(ctx.state.auditEvents.map((e) => e.metadata)).toEqual([
+      expect.objectContaining({ communityCreated: true, role: "ADMIN" }),
+      expect.objectContaining({
+        communityCreated: false,
+        role: "ADMIN",
+        previousRole: null,
+      }),
+    ]);
+    await selectCommunity("user_2", G_ADMIN);
+    expect(ctx.state.auditEvents).toHaveLength(2);
+
+    // The Discord owner of a guild whose membership was ADMIN becomes OWNER.
+    guildsMock.get.mockResolvedValue({
+      status: "ok",
+      guilds: [guild(G_ADMIN, "owner")],
+    });
+    await selectCommunity("user_2", G_ADMIN);
+    expect(ctx.state.auditEvents).toHaveLength(3);
+    expect(ctx.state.auditEvents[2]!.metadata).toMatchObject({
+      role: "OWNER",
+      previousRole: "ADMIN",
+    });
+  });
+
+  it("writes no audit event for forbidden, invalid or failed selections", async () => {
+    await selectCommunity("user_1", G_OTHER);
+    await selectCommunity("user_1", "nope");
+    ctx.hooks.beforeTransaction = () => {
+      throw new Error("down");
+    };
+    await selectCommunity("user_1", G_OWNED);
+    expect(ctx.state.auditEvents).toHaveLength(0);
   });
 
   it("refreshes the community name and icon on re-selection", async () => {

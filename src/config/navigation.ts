@@ -73,14 +73,10 @@ export const navigation: readonly NavItem[] = [
     label: "Moderation",
     href: "/moderation",
     icon: ShieldCheck,
-    status: "soon",
+    status: "available",
     phase: 7,
-    description: "Moderation actions and an audit trail in one place.",
-    planned: [
-      "Warn, timeout, kick and ban from NEXUS",
-      "Case history for each member",
-      "An audit log of actions taken by people and by the bot",
-    ],
+    description:
+      "Warnings, timeouts and timeout removals applied by the bot, with a case history and an audit trail.",
   },
   {
     label: "Leaderboard",

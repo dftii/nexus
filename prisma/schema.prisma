@@ -48,6 +48,8 @@ model User {
   memberships                  CommunityMembership[]
   automationRules              AutomationRule[]
   resolvedAutomationExecutions AutomationExecution[]
+  moderationCasesRequested     ModerationCase[]      @relation("ModerationCaseModerator")
+  moderationCasesResolved      ModerationCase[]      @relation("ModerationCaseResolver")
 
   @@map("users")
 }
@@ -89,6 +91,8 @@ model Community {
   engagementSettings   CommunityEngagementSettings?
   memberExperience     CommunityMemberExperience[]
   memberDailyXp        CommunityMemberDailyExperience[]
+  moderationCases      ModerationCase[]
+  auditEvents          AuditEvent[]
 
   @@index([ownerId])
   @@map("communities")
@@ -394,4 +398,117 @@ model CommunityMemberDailyExperience {
   @@id([communityId, authorDiscordId, day])
   @@index([communityId, day])
   @@map("community_member_daily_experience")
+}
+
+/// Phase 7: moderation actions NEXUS supports. WARN is an internal record
+/// (the bot only confirms the target is a member); the others change Discord.
+enum ModerationActionType {
+  WARN
+  TIMEOUT
+  TIMEOUT_REMOVE
+
+  @@map("moderation_action_type")
+}
+
+/// Phase 7: lifecycle of a moderation case (see docs/ARCHITECTURE.md).
+/// UNCERTAIN = Discord may or may not have applied it; never retried
+/// automatically.
+enum ModerationCaseStatus {
+  PENDING
+  RUNNING
+  SUCCEEDED
+  FAILED
+  UNCERTAIN
+
+  @@map("moderation_case_status")
+}
+
+/// Phase 7: one moderation request and its outcome. Created by the web app
+/// (OWNER/ADMIN), executed by the bot. The request itself (target, reason,
+/// duration, moderator) is never edited; corrections are audit events.
+model ModerationCase {
+  id                 String               @id @default(cuid())
+  communityId        String               @map("community_id")
+  /// Client-generated UUID of the form submission: a double submit cannot
+  /// create a second case.
+  requestId          String               @map("request_id")
+  actionType         ModerationActionType @map("action_type")
+  targetDiscordId    String               @map("target_discord_id")
+  /// Username the bot saw when it fetched the member (display only).
+  targetUsername     String?              @map("target_username")
+  reason             String
+  /// TIMEOUT only: requested length, 60 to 2,419,200 seconds.
+  durationSeconds    Int?                 @map("duration_seconds")
+  moderatorId        String?              @map("moderator_id")
+  /// Snapshot of the moderator's Discord identity at request time.
+  moderatorDiscordId String               @map("moderator_discord_id")
+  moderatorName      String               @map("moderator_name")
+  status             ModerationCaseStatus @default(PENDING)
+  attempts           Int                  @default(0)
+  /// FAILED only: Discord refused or nothing was sent, so trying again is safe.
+  retryable          Boolean              @default(false)
+  /// Stable machine code and a safe human message (never a raw Discord body).
+  errorCode          String?              @map("error_code")
+  errorMessage       String?              @map("error_message")
+  /// TIMEOUT: the exact `communication_disabled_until` the bot sent. Lets the
+  /// bot verify an UNCERTAIN attempt by reading the member back.
+  timeoutUntil       DateTime?            @map("timeout_until")
+  /// Last read-only check of the member after an UNCERTAIN attempt.
+  verifiedAt         DateTime?            @map("verified_at")
+  /// Moderator decision on an UNCERTAIN case.
+  resolvedAt         DateTime?            @map("resolved_at")
+  resolvedById       String?              @map("resolved_by_id")
+  createdAt          DateTime             @default(now()) @map("created_at")
+  startedAt          DateTime?            @map("started_at")
+  completedAt        DateTime?            @map("completed_at")
+  updatedAt          DateTime             @updatedAt @map("updated_at")
+
+  community  Community @relation(fields: [communityId], references: [id], onDelete: Cascade)
+  moderator  User?     @relation("ModerationCaseModerator", fields: [moderatorId], references: [id], onDelete: SetNull)
+  resolvedBy User?     @relation("ModerationCaseResolver", fields: [resolvedById], references: [id], onDelete: SetNull)
+
+  @@unique([communityId, requestId])
+  @@index([communityId, createdAt(sort: Desc)])
+  @@index([communityId, targetDiscordId, createdAt(sort: Desc)])
+  @@index([status, createdAt])
+  @@map("moderation_cases")
+}
+
+/// Who performed an audited action.
+enum AuditActorType {
+  USER
+  BOT
+
+  @@map("audit_actor_type")
+}
+
+/// Phase 7: NEXUS's own append-only audit trail (not Discord's server Audit
+/// Log). A database trigger rejects UPDATE and DELETE; corrections are new
+/// events. `actorUserId` has no foreign key on purpose, so deleting a user can
+/// never rewrite history.
+model AuditEvent {
+  id             String         @id @default(cuid())
+  communityId    String         @map("community_id")
+  actorType      AuditActorType @map("actor_type")
+  actorUserId    String?        @map("actor_user_id")
+  /// Snapshot of the actor's Discord identity (USER actors).
+  actorDiscordId String?        @map("actor_discord_id")
+  actorName      String?        @map("actor_name")
+  /// Dotted action name, e.g. `moderation.timeout.requested` (src/lib/audit.ts).
+  action         String
+  entityType     String         @map("entity_type")
+  entityId       String         @map("entity_id")
+  /// Groups the events of one operation (e.g. a moderation case id).
+  correlationId  String?        @map("correlation_id")
+  /// Small allow-listed fields only: no secrets, no message content, no
+  /// request bodies, no raw Discord responses.
+  metadata       Json           @default("{}")
+  createdAt      DateTime       @default(now()) @map("created_at")
+
+  community Community @relation(fields: [communityId], references: [id], onDelete: Cascade)
+
+  @@index([communityId, createdAt(sort: Desc)])
+  @@index([communityId, entityType, entityId])
+  @@index([communityId, action, createdAt(sort: Desc)])
+  @@map("audit_events")
 }

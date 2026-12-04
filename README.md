@@ -4,27 +4,29 @@ NEXUS is a community management and analytics platform for Discord servers:
 insights about growth and engagement, automations, XP and leaderboards, and
 moderation tooling in one dashboard.
 
-> **Status: Phase 6 - Engagement: XP and leaderboards (implemented, live check
-> pending).** You
-> can sign in with Discord, select a server you manage, invite the NEXUS bot to
-> it and run the bot as a second process. The Overview shows the bot status (not
-> installed / offline / online) and **real** message metrics, and `/analytics`
-> shows daily messages and active authors, a channel table and an hour x weekday
-> heatmap for 7, 30 or 90 days. New in Phase 5: `/automations` lets an owner or
-> administrator create rules of the form "when the recorded messages of the UTC
-> day reach N, post this fixed text in this channel", and the bot evaluates them
-> every minute. New in Phase 6: an owner or administrator can turn on **XP**, and
-> `/leaderboard` ranks members by XP and level (all time, last 7 and last 30
-> days). Everything is built only from message metadata the bot stores (plus the
-> author's Discord username, kept only for the leaderboard); message text is never
-> read. The public **demo** at `/demo` is the only
-> dashboard with generated sample data and says so. See
-> [docs/PROJECT_PLAN.md](docs/PROJECT_PLAN.md) and
+> **Status: Phase 7 - Moderation and NEXUS audit trail (implemented and tested,
+> live check pending).** You can sign in with Discord, select a server you
+> manage, invite the NEXUS bot to it and run the bot as a second process. The
+> Overview shows the bot status (not installed / offline / online) and **real**
+> message metrics, and `/analytics` shows daily messages and active authors, a
+> channel table and an hour x weekday heatmap for 7, 30 or 90 days.
+> `/automations` lets an owner or administrator create rules of the form "when
+> the recorded messages of the UTC day reach N, post this fixed text in this
+> channel", and `/leaderboard` ranks members by XP and level. New in Phase 7:
+> `/moderation` lets an owner or administrator issue **warnings, timeouts and
+> timeout removals** (the bot applies the timeouts through Discord), keeps a case
+> history, and `/moderation/audit` shows **NEXUS's own append-only audit
+> trail** of those actions and of the settings changes made in the dashboard.
+> Moderators can read it but not act. Everything about activity is built only from
+> message metadata the bot stores; message text is never read. The public
+> **demo** at `/demo` is the only dashboard with generated sample data and says
+> so. Phase 7 also upgraded Next.js to 16.5.0 for published security advisories
+> (ADR-052). See [docs/PROJECT_PLAN.md](docs/PROJECT_PLAN.md) and
 > [docs/PROGRESS.md](docs/PROGRESS.md) for exactly what has and has not been
-> verified: agents never start the live bot, so XP (a real award in a real
-> server), the automations (a real post) and the Phase 4 aggregation against a
-> real server still need the manual checks in the
-> [bot README](src/bot/README.md#xp-and-leaderboards-phase-6).
+> verified: agents never start the live bot, so a real timeout in a real server,
+> XP, automations and the Phase 4 aggregation still need the manual checks in the
+> [bot README](src/bot/README.md#manual-test-plan-server-capturas). **NEXUS is not
+> production-ready.**
 
 ## Stack
 
@@ -147,8 +149,9 @@ Local setup uses two terminals:
    `DISCORD_GUILD_ALLOWLIST` (the ids of the servers it may process).
 
 On the Overview of a server, **Invite bot** opens Discord's authorize page with
-two permissions, View Channels and Send Messages (only used by automations), and
-the server pre-selected. The page then shows
+three permissions, View Channels, Send Messages (only used by automations) and
+Moderate Members (only used by moderation timeouts), and the server
+pre-selected. The page then shows
 the real state: _not installed_, _installed · offline_ or _online_ (a heartbeat
 within the last 3 minutes), plus message counts and recent activity. The bot
 stores only message id, channel id, author id and timestamp per message (plus the
@@ -220,11 +223,12 @@ second confirmation) and the latest 50 executions with their status:
 For an `UNCERTAIN` execution the administrator can **mark it as sent** or, only on
 the same UTC day, **allow a retry**. On a past day only the resolution is recorded.
 
-**Bot permission.** The invite link now asks for View Channels and Send Messages
-(`permissions=3072`) and nothing else. Servers where the bot was already installed
-do **not** gain the permission because the link changed: open the invite link
-again and authorize it, or give the NEXUS bot role Send Messages in Server
-Settings. A channel permission override can still deny it; the execution then
+**Bot permission.** Automations need Send Messages (the invite link has asked for
+it since Phase 5; Phase 7 added Moderate Members, see Moderation below, so the
+current value is `permissions=1099511630848`). Servers where the bot was
+installed earlier do **not** gain a permission because the link changed: open the
+invite link again and authorize it, or give the NEXUS bot role Send Messages in
+Server Settings. A channel permission override can still deny it; the execution then
 fails with `MISSING_PERMISSIONS` and the history says so. Decisions: ADR-039 to
 ADR-044 in [docs/DECISIONS.md](docs/DECISIONS.md#adr-039); bot details and the
 manual test plan in [src/bot/README.md](src/bot/README.md#automations-phase-5).
@@ -272,6 +276,73 @@ Decisions: ADR-045 to ADR-047 in [docs/DECISIONS.md](docs/DECISIONS.md#adr-045);
 bot details and the manual test plan in
 [src/bot/README.md](src/bot/README.md#xp-and-leaderboards-phase-6).
 
+## Moderation and audit trail
+
+Phase 7 adds `/moderation` for the selected server. **Owners and administrators**
+can act; **moderators** can view everything but not act; ordinary members get a
+permission-denied page. The role comes from the NEXUS membership, checked on the
+server for every page and action.
+
+**Supported actions (and nothing else):**
+
+| Action             | What happens                                                                                                                                          |
+| ------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Warning**        | Recorded as a case. Nothing is sent to Discord and the member is not messaged. The bot only confirms the user is a member, so the bot must be online. |
+| **Timeout**        | The bot sets Discord's communication timeout (60 seconds to 28 days) with a second confirmation step.                                                 |
+| **Remove timeout** | The bot clears the timeout. If the member is not timed out it succeeds without sending anything to Discord.                                           |
+
+There is **no** ban, kick, role change, message deletion, content moderation,
+direct message to the target or member search. You identify the member by their
+Discord **user id**: turn on Developer Mode (User Settings -> Advanced), then
+right-click the member -> Copy User ID. Every request needs a reason (3 to 512
+characters), which also goes into Discord's own audit log as
+`NEXUS case <id>: <reason>` for timeouts.
+
+**Case lifecycle.** The web app writes a case as `PENDING`; the bot (every 5
+seconds, only when the server is in `DISCORD_GUILD_ALLOWLIST`) claims it and
+checks, before any Discord write, that the bot has Moderate Members, the user is
+a member, the member is not the server owner or an Administrator, and the bot's
+highest role is above the member's. The outcome is one of:
+
+| Status      | Meaning                                                                                                                                                        |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PENDING`   | Queued. If the bot does not start it within 10 minutes it fails with `REQUEST_EXPIRED` and is never executed.                                                  |
+| `RUNNING`   | The bot is applying it.                                                                                                                                        |
+| `SUCCEEDED` | Done (or, for a removal, nothing needed doing).                                                                                                                |
+| `FAILED`    | Definitely not applied; the case shows a stable error code. Rate-limit and unreachable-server failures are retried (30 s apart, 3 attempts); the rest are not. |
+| `UNCERTAIN` | Discord did not confirm (timeout, 5xx) or the bot stopped mid-write. **Never re-executed automatically.**                                                      |
+
+For an `UNCERTAIN` case the bot first does one **read-only** check of the member
+and settles the case if it can tell; otherwise an owner or administrator chooses
+**Applied** or **Not applied** on the case page, and can then submit a new request.
+Resubmitting the same form is safe (one case), and a second timeout or removal
+for a member who already has one in flight is refused.
+
+**Bot permission and hierarchy.** The invite link now also asks for **Moderate
+Members** (`permissions=1099511630848` = View Channels + Send Messages + Moderate
+Members). A server that already has the bot does not gain it: open **Re-authorize
+the bot** again (or the invite link) and authorize, or give the NEXUS bot role
+Moderate Members in Server Settings -> Roles. Discord also requires the bot's
+role to be **above** the member's highest role (drag it up in the role list); the
+server owner and members with Administrator cannot be timed out by anyone. The
+Gateway intents are unchanged (`Guilds`, `GuildMessages`); there is no View Audit
+Log permission and no `GuildModeration` or members intent.
+
+**NEXUS audit trail.** `/moderation/audit` lists who did what in the dashboard:
+every moderation request, result, resolution and correction, XP settings
+changes, automation rule changes and resolutions (never the rule's message text),
+and a community being connected. It is NEXUS's own record and is **not** Discord's
+Audit Log: actions taken directly in Discord, or by other bots, are not in it.
+The table is append-only (a database trigger rejects `UPDATE` and `DELETE`);
+mistakes are fixed with a new event, such as a case correction note, never by
+editing history. Limits: `TRUNCATE` and anyone with direct superuser access to the
+database can still bypass the triggers, and a community that has audit events
+cannot be deleted by cascade (NEXUS never deletes communities).
+
+Decisions: ADR-048 to ADR-051 in [docs/DECISIONS.md](docs/DECISIONS.md#adr-048);
+bot details and the manual test plan in
+[src/bot/README.md](src/bot/README.md#moderation-phase-7).
+
 ## Database
 
 PostgreSQL runs through `docker-compose.yml` (`postgres:17-alpine`, named
@@ -280,10 +351,12 @@ volume, healthcheck). Models: `User`, `Account` and `Session` (Auth.js),
 Phase 4 tables `CommunityDailyActivity`, `ChannelDailyActivity` and
 `DiscordChannel`, the Phase 5 tables `AutomationRule` and
 `AutomationExecution`, and the Phase 6 tables `CommunityEngagementSettings`,
-`CommunityMemberExperience` and `CommunityMemberDailyExperience`; see
+`CommunityMemberExperience` and `CommunityMemberDailyExperience`, and the Phase 7
+tables `ModerationCase` and `AuditEvent`; see
 [docs/DECISIONS.md](docs/DECISIONS.md#adr-018),
-[ADR-032](docs/DECISIONS.md#adr-032), [ADR-039](docs/DECISIONS.md#adr-039) and
-[ADR-045](docs/DECISIONS.md#adr-045) for the schema decisions.
+[ADR-032](docs/DECISIONS.md#adr-032), [ADR-039](docs/DECISIONS.md#adr-039),
+[ADR-045](docs/DECISIONS.md#adr-045) and [ADR-048](docs/DECISIONS.md#adr-048) for
+the schema decisions.
 
 ```bash
 npm run db:up                 # start PostgreSQL
@@ -291,9 +364,10 @@ npm run db:deploy             # apply committed migrations (safe: never resets)
 npx prisma migrate status     # "Database schema is up to date!" when in sync
 ```
 
-There are six migrations: `20261028000000_init`, `20261028120000_auth`,
+There are seven migrations: `20261028000000_init`, `20261028120000_auth`,
 `20261029000000_bot_activity`, `20261030000000_analytics`,
-`20261031000000_automations` and `20261204000000_engagement` (all additive). Use `db:deploy` to apply them. `db:migrate` (`prisma migrate dev`)
+`20261031000000_automations`, `20261204000000_engagement` and
+`20261204120000_moderation` (all additive). Use `db:deploy` to apply them. `db:migrate` (`prisma migrate dev`)
 is for creating a new migration while developing and may offer to reset a
 database that has drifted: read its prompt before answering.
 
@@ -310,7 +384,10 @@ database that has drifted: read its prompt before answering.
 | `/automations`                               | Signed in | Rules, editor and execution history; owners and administrators only.                                                                                                |
 | `/automations/new`, `/automations/[id]/edit` | Signed in | Create or edit a rule (same access).                                                                                                                                |
 | `/leaderboard`                               | Signed in | XP ranking of your selected server (`?period=lifetime`, `7d`, `30d`; `?page=`); everyone in the server can view it, owners and administrators edit the XP settings. |
-| `/moderation`, `/settings`                   | Signed in | "Coming soon" pages naming the phase that delivers them.                                                                                                            |
+| `/moderation`                                | Signed in | Overview, create form and filtered case list. Owners and administrators act; moderators view; members are denied.                                                   |
+| `/moderation/cases/[id]`                     | Signed in | One case: status, error, history, resolve an `UNCERTAIN` case, add a correction (same access).                                                                      |
+| `/moderation/audit`                          | Signed in | NEXUS audit trail of the selected server (filters, 25 per page); owners, administrators and moderators.                                                             |
+| `/settings`                                  | Signed in | "Coming soon" page naming the phase that delivers it.                                                                                                               |
 
 Authorization is always checked on the server (`requireUser()` in each page and
 action); see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#authentication-and-authorization).
@@ -367,8 +444,9 @@ avatar, chart, dropdown-menu. Details:
 sidebar (from `lg`), header (page title, the demo-data indicator on `/demo`
 only, the account menu or a "Sign in" link, drawer menu button below `lg`) and
 the `main` landmark. The nav comes from `src/config/navigation.ts`; Overview,
-Analytics and Automations are available, the other sections are `status: "soon"` and render an
-honest "Coming soon" page naming the roadmap phase that delivers them. On
+Analytics, Automations, Moderation (phase 7) and Leaderboard are available; any
+section still marked `status: "soon"` (such as Settings) renders an honest "Coming
+soon" page naming the roadmap phase that delivers it. On
 `/demo` the Overview link points at `/demo`.
 
 ## Demo mode
@@ -381,6 +459,14 @@ data - no Discord server connected" banner. Demo numbers are **never** shown for
 a real community: `/` renders only real bot data (or the install steps).
 
 ## Troubleshooting
+
+**A moderation case failed.** Open it in `/moderation`: the error code and
+message say why. `MISSING_PERMISSIONS`: the bot lacks Moderate Members
+(re-authorize it or give its role the permission). `ROLE_HIERARCHY`: move the
+NEXUS bot role above the member's highest role. `TARGET_IS_OWNER` and
+`TARGET_IS_ADMIN` cannot be changed. `REQUEST_EXPIRED`: the bot was offline for
+10 minutes. An `UNCERTAIN` case needs a decision; see Moderation above and the
+[bot README](src/bot/README.md#troubleshooting).
 
 **An automation did not post.** Open the execution in `/automations`: its status
 and message come from the error code. `MISSING_PERMISSIONS`: the bot lacks View
@@ -429,7 +515,7 @@ authorization expired or was revoked. Use the button to sign in again.
 
 - The bot (`src/bot/`) records message metadata only. Joins, leaves, voice and
   reactions are not collected, so there is no member growth, churn or retention
-  cohort analytics; moderation does not exist yet.
+  cohort analytics.
 - The live bot has not been started by any automated check: the Gateway
   connection, heartbeat, invite flow, daily aggregation and retention against a
   real server are pending a manual run (see the bot README and
@@ -441,7 +527,16 @@ authorization expired or was revoked. Use the button to sign in again.
   the bot cannot record a send's result after posting, the execution turns
   `UNCERTAIN` after 5 minutes and the Discord message id is lost.
 - Servers that installed the bot before Phase 5 must re-authorize it (or grant
-  the role Send Messages) before automations can post.
+  the role Send Messages) before automations can post, and servers that
+  installed it before Phase 7 must do the same for Moderate Members before
+  timeouts work.
+- Moderation **has never been run against a real Discord server**. It supports
+  warnings, timeouts and timeout removals only (no ban, kick, role or message
+  actions, no content moderation, no DMs to the target, no member search: the
+  target is a user id). Warnings need the bot online. The bot role must be above
+  the target, and the owner and Administrators cannot be timed out. The audit
+  trail contains only what NEXUS did; it is append-only through database
+  triggers, which `TRUNCATE` or a database superuser can bypass.
 - XP **has never been awarded in a real Discord server**. Only messages the bot
   records while XP is on count: no backfill, nothing earned while the bot is
   offline, and a deleted message keeps its XP. A member's username updates only
@@ -464,14 +559,20 @@ authorization expired or was revoked. Use the button to sign in again.
   loses Manage Server keeps their NEXUS membership until periodic
   re-verification exists (planned with the bot).
 - Discord tokens are stored in plain text in the `accounts` table (Auth.js
-  adapter default); encrypting them at rest is future hardening.
+  adapter default). Encrypting them at rest is **deferred** hardening, not done
+  in Phase 7.
+- `npm audit` still reports one moderate advisory (`effect` 3.20.0, pulled in
+  by `@prisma/config` 7.10.1; a ReDoS in a schema helper). It only affects the
+  Prisma CLI at development time and the only offered fix downgrades Prisma to 6
+  (breaking), so it is left; see ADR-052.
+- NEXUS is a development project and is **not production-ready**.
 - No light theme and no automated accessibility audit.
 
 ## Project layout
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). In short: `src/app` (thin
 routes), `src/features/<name>` (feature modules), `src/components/{ui,layout,common}`,
-`src/lib`, `src/server/{db,auth,discord,communities,activity,automations,engagement}`, `src/bot` (the
+`src/lib`, `src/server/{db,auth,discord,communities,activity,automations,engagement,moderation,audit}`, `src/bot` (the
 bot process), `src/config`, `prisma/`, `tests/`.
 
 ## Documentation

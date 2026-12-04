@@ -10,8 +10,9 @@ src/
   app/            Routes only (thin). Pages, layouts, route handlers.
     (app)/        Route group with the app shell layout
       (protected)/  Signed-in pages: / (Overview), /analytics, /automations
-                    (+ new, [id]/edit), /leaderboard, /onboarding, and the
-                    placeholder pages for sections that are not built
+                    (+ new, [id]/edit), /leaderboard, /moderation (+ cases/[id],
+                    audit), /onboarding, and the placeholder pages for sections
+                    that are not built
       demo/         Public demo dashboard (sample data)
     login/        Public sign-in page
     api/auth/     Auth.js route handlers
@@ -34,6 +35,10 @@ src/
                        access (OWNER/ADMIN), queries, mutations. server-only.
   server/engagement/   XP settings and the leaderboard for /leaderboard:
                        access (OWNER/ADMIN edit), queries, mutations. server-only.
+  server/moderation/   Cases for /moderation: access (OWNER/ADMIN act,
+                       MODERATOR views), queries, mutations. server-only.
+  server/audit/        `recordAudit`, `userActor` and the audit-trail reads
+                       for /moderation/audit. server-only.
   config/         Static app config (site name, nav, ...)
   generated/      Prisma client output. Gitignored; created by `prisma generate`.
   bot/            Discord bot process (own entrypoint, not part of Next.js)
@@ -69,6 +74,7 @@ Discord Gateway -> bot handlers -> bot services -> batch writer -> PostgreSQL
                                        \-> aggregation / retention (every 15 min)
                                        \-> automation evaluator (every 60 s) -> Discord (channel.send)
                                        \-> XP awarding (same transaction as the insert)
+                                       \-> moderation executor (every 5 s) -> Discord (member timeout)
 ```
 
 Signed-in pages read the session, memberships and (onboarding only) Discord. The
@@ -265,6 +271,12 @@ bot XP awarding (Phase 6, inside the batch insert, see "Engagement: XP and leade
                   -> community_member_experience / community_member_daily_experience
   /leaderboard (src/server/engagement) reads both tables, admins edit
   community_engagement_settings
+
+bot moderation (Phase 7, every 5 s, see "Moderation and audit trail")
+  /moderation (src/server/moderation) -> moderation_cases (PENDING) + audit_events
+  moderation_cases -> executor -> Discord REST (member read, timeout write)
+                   -> moderation_cases (final status) + audit_events (same transaction)
+  /moderation, /moderation/cases/[id], /moderation/audit read both tables
 ```
 
 Metadata only: message id, guild id, channel id, author id and timestamp are
@@ -528,8 +540,9 @@ never written to `message_events` and never logged. There is no per-message XP
 ledger. The XP tables do not read or reference `message_events`, so the 30-day raw
 deletion (ADR-034) leaves total XP and daily XP rows intact; daily XP rows are
 kept indefinitely (known limit, one small row per active member per day). The
-intents (`Guilds`, `GuildMessages`) and the invite permissions (`3072`) did not
-change.
+intents (`Guilds`, `GuildMessages`) did not change in Phase 6, and neither did the
+invite permissions at that time (3072; Phase 7 later added Moderate Members, see
+"Invite link").
 
 Limits: only messages the bot records count (no backfill, nothing while the bot is
 offline); a deleted Discord message keeps its XP; the username refreshes only the
@@ -541,11 +554,146 @@ built. Not verified live yet: see [PROGRESS.md](PROGRESS.md) (Phase 6).
 
 `buildBotInviteUrl` (`src/lib/discord-invite.ts`) builds the authorize URL on the
 server from the public OAuth Client ID (`AUTH_DISCORD_ID`) and the community's
-guild id, with `scope=bot` and `permissions=3072` (View Channels 1024 + Send
-Messages 2048; 1024 only until Phase 4). It is rendered as a plain link;
-installation is confirmed only by the bot itself (ADR-029, ADR-043). Servers that
-already have the bot do not gain Send Messages from the changed link: they must
-re-authorize or give the role the permission.
+guild id, with `scope=bot` and `permissions=1099511630848`:
+`BOT_INVITE_PERMISSIONS` = View Channel (1024) | Send Messages (2048) | Moderate
+Members (`1 << 40`), taken from `PermissionFlagsBits` of `discord-api-types/v10`
+(a bigint, sent as a decimal string, because bit 40 exceeds 32 bits). History: 1024
+until Phase 4, 3072 in Phases 5 and 6 (ADR-043), 1099511630848 since Phase 7
+(ADR-051). It is rendered as a plain link; installation is confirmed only by the
+bot itself (ADR-029, ADR-043). Servers that already have the bot do not gain a
+permission from a changed link: they must re-authorize or give the bot's role the
+permission (Send Messages for automations, Moderate Members for timeouts). Nothing
+else is requested: no Administrator, no Manage \*, no Kick/Ban, no View Audit Log.
+
+### Moderation and audit trail
+
+Phase 7. The web app queues moderation requests; the bot executes them. They
+share only the database, like every other feature. Decisions: ADR-048 to ADR-051.
+
+| Module                                                           | Responsibility                                                                                                                                                                 |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `lib/moderation.ts`                                              | `moderationRequestSchema` (Zod), `sanitizeReason`, timeout presets and limits, `MAX_MODERATION_ATTEMPTS` (3), request TTL (10 min), error code texts. Pure.                    |
+| `lib/audit.ts`                                                   | `AUDIT_ACTIONS` (action name to label), `auditEventData` (the row both processes insert: scalar metadata, at most 20 keys, strings at most 512). Pure.                         |
+| `lib/moderation-params.ts`, `lib/audit-params.ts`                | Parse and clamp the list filters and pages from the URL (invalid means default).                                                                                               |
+| `server/moderation/*`                                            | `access.ts`, scoped `queries.ts` (overview, list, case detail), `mutations.ts` (`createCase`, `resolveCase`, `addCorrection`).                                                 |
+| `server/audit/*`                                                 | `recordAudit(input, db)` (pass the transaction client), `userActor` (Discord id and display name snapshot), `loadAuditPage`.                                                   |
+| `bot/services/moderation-executor.ts`                            | Scheduler (5 s, single flight, awaited stop) and the per-case flow: pure rules (`checkMemberRules`, `wasApplied`, `discordReason`) and injected ports.                         |
+| `bot/services/moderation-repository.ts`                          | The only SQL: candidate lists, conditional claims and completions, `recordTimeoutUntil`, `recordVerification`. Each completion writes its audit event in the same transaction. |
+| `bot/handlers/moderation-discord.ts`                             | discord.js adapter: reads from the Gateway cache plus one REST member fetch, the single write (`disableCommunicationUntil` / `timeout(null)`), error classification.           |
+| `features/moderation`, `features/audit`, `app/.../moderation/**` | Page gate, overview, create form with a confirmation step, case list and filters, case detail with resolve and correction forms, audit table.                                  |
+
+**Access.** `canViewModeration` (OWNER, ADMIN, MODERATOR) opens every page;
+`canManageModeration` (OWNER, ADMIN) is required to create a request, resolve an
+`UNCERTAIN` case or add a correction. MEMBER is denied. The community always comes
+from `getActiveCommunity(user.id)` on the server, and every query filters by that
+community id, so another community's case id is simply "not found".
+
+**Schema** (migration `20261204120000_moderation`, additive):
+
+- `moderation_cases`: one row per request. Request fields (`community_id`,
+  `request_id`, `action_type`, `target_discord_id`, `reason`, `duration_seconds`,
+  `moderator_discord_id`, `moderator_name`, `created_at`) are immutable (trigger);
+  outcome fields are `status`, `attempts`, `retryable`, `error_code`,
+  `error_message`, `target_username`, `timeout_until`, `verified_at`,
+  `resolved_at`, `resolved_by_id` and the timestamps. A `CHECK` bounds attempts,
+  reason length (1 to 512) and requires `duration_seconds` (60 to 2,419,200)
+  exactly for `TIMEOUT`. `UNIQUE (community_id, request_id)` makes a double submit
+  one case. A partial unique index `moderation_cases_one_active_per_target` on
+  `(community_id, target_discord_id)` where status is `PENDING` or `RUNNING` and
+  the action is not `WARN` allows at most one in-flight timeout or removal per
+  member.
+- `audit_events`: append-only. A trigger rejects `UPDATE` and `DELETE`.
+  `actor_user_id` has no foreign key, so deleting a user cannot rewrite history;
+  the actor's Discord id and name are snapshots. `community_id` does cascade, so a
+  community that has audit events cannot be deleted (NEXUS never deletes
+  communities). `TRUNCATE` is not blocked (the integration tests rely on it) and
+  a database superuser can drop the triggers: the guarantee is against
+  application bugs and ordinary access, not against a hostile database owner.
+
+**Lifecycle.**
+
+| From                  | To          | Who and when                                                                                                                                |
+| --------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| (new)                 | `PENDING`   | Web, in one transaction with the `moderation.<action>.requested` audit event.                                                               |
+| `PENDING`             | `RUNNING`   | Bot, conditional `updateMany` (count 0 means someone else claimed it); `attempts + 1`.                                                      |
+| `PENDING` over 10 min | `FAILED`    | Bot: `REQUEST_EXPIRED`, never executed (the bot was offline).                                                                               |
+| `FAILED` (retryable)  | `RUNNING`   | Bot, at least 30 s after the failure and below 3 attempts (`RATE_LIMITED`, `GUILD_UNAVAILABLE`); same conditional claim.                    |
+| `RUNNING`             | `SUCCEEDED` | Bot, after the checks and the Discord write (a warning writes nothing to Discord).                                                          |
+| `RUNNING`             | `FAILED`    | Bot: nothing was written, or Discord answered with a definite refusal (error code stored).                                                  |
+| `RUNNING`             | `UNCERTAIN` | Bot: Discord did not answer (5xx or no response: `UNCONFIRMED`), or the case stayed `RUNNING` over 2 minutes (`INTERRUPTED`, process died). |
+| `UNCERTAIN`           | `SUCCEEDED` | Bot read-back found it applied (`moderation.case.verified`), or an owner or administrator chose **Applied**.                                |
+| `UNCERTAIN`           | `FAILED`    | An owner or administrator chose **Not applied** (not retryable; a new request is the way forward).                                          |
+
+Every transition is a conditional update on the expected current status, so
+overlapping passes, two bot processes or a restart cannot act twice. Each final
+status and its audit event (`moderation.case.succeeded|failed|uncertain`, actor
+BOT) commit in one transaction. The executor runs only when
+`DISCORD_GUILD_ALLOWLIST` is set (it fails closed), takes at most 5 candidates per
+pass, oldest first, and ignores servers outside the allowlist (`GUILD_NOT_ALLOWED`).
+A `PENDING` case simply continues after a restart.
+
+**Checks before any Discord write**, each mapped to a stable error code: the
+saved row is revalidated (`INVALID_REQUEST`); the guild is cached and available
+(`GUILD_UNAVAILABLE`, retryable); for timeouts the bot has Moderate Members
+(`MISSING_PERMISSIONS`; a warning does not need it); the target is not the bot
+(`TARGET_IS_BOT_SELF`); the member exists, read by REST `members.fetch` with
+`force: true`, which needs no members intent (`MEMBER_NOT_FOUND`; a network error
+here is a retryable `FAILED` because nothing was written); the member is not the
+owner (`TARGET_IS_OWNER`) or an Administrator (`TARGET_IS_ADMIN`); the bot's
+highest role is strictly above the member's (`ROLE_HIERARCHY`).
+
+**The write and its errors.** `TIMEOUT` computes `until = now + duration`, stores
+it in `timeout_until` **before** the PATCH (so a later read-back can compare), then
+calls `disableCommunicationUntil(until, reason)`. `TIMEOUT_REMOVE` on a member who
+is not timed out succeeds with outcome `already_not_timed_out` and sends nothing;
+otherwise it calls `timeout(null, reason)`. The Discord audit-log reason is
+`NEXUS case <id>: <reason>` (cut at 512 characters). Classification: 429 or a
+rate-limit rejection is `RATE_LIMITED` (retryable); 403, code 50013 or 50001 is
+`MISSING_PERMISSIONS`; 404 or code 10007 is `MEMBER_NOT_FOUND`; any other 4xx is
+`DISCORD_ERROR`; a 5xx or no response is `UNCERTAIN` (`UNCONFIRMED`), never retried
+automatically. Raw Discord responses are never stored.
+
+**`UNCERTAIN` reconciliation.** The bot never re-executes an unconfirmed write. For
+an unresolved, unverified `UNCERTAIN` timeout or removal it fetches the member once
+(read-only): a timeout counts as applied when `communication_disabled_until` is
+within 1 second of the stored `timeout_until` (no stored value means it cannot
+verify), a removal when the member is not timed out. Applied turns the case
+`SUCCEEDED`; anything else leaves it `UNCERTAIN` and sets `verified_at`. Both write
+a `moderation.case.verified` event (metadata `applied`, `outcome`). The moderator's
+**Applied** or **Not applied** choice is the final word: a conditional update
+sets `resolved_at` and `resolved_by_id` and writes `moderation.case.resolved`.
+Cases are never edited otherwise; a mistake is annotated with
+`moderation.case.corrected` (a note on the audit trail only).
+
+**Audit trail.** `audit_events` holds NEXUS's own record, not Discord's Audit Log.
+The bot does not read Discord's log: there is no View Audit Log permission and no
+`GuildModeration` intent, so actions taken directly in Discord or by other bots
+are not in it. Actions written today:
+
+| Action                                                                                             | Written by                                           | Metadata keys                                                                                  |
+| -------------------------------------------------------------------------------------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `moderation.warn.requested`, `moderation.timeout.requested`, `moderation.timeout_remove.requested` | web (`createCase`, same transaction)                 | `actionType`, `targetDiscordId`, `durationSeconds`, `reason`                                   |
+| `moderation.case.succeeded`, `moderation.case.failed`, `moderation.case.uncertain`                 | bot (with the status change)                         | `actionType`, `errorCode`, `outcome`                                                           |
+| `moderation.case.verified`                                                                         | bot (read-back)                                      | `actionType`, `applied`, `outcome`                                                             |
+| `moderation.case.resolved`, `moderation.case.corrected`                                            | web                                                  | `choice`, `actionType`; `note`, `actionType`                                                   |
+| `xp.settings.updated`                                                                              | web (`saveEngagementSettings`)                       | `enabled`, `xpPerMessage`, `cooldownSeconds`, `dailyXpCap` and the `previous*` values          |
+| `automation.rule.created`, `.updated`                                                              | web (`saveRule`)                                     | `name`, `enabled`, `threshold`, `triggerChannelId`, `actionChannelId` (never the message text) |
+| `automation.rule.enabled`, `.disabled`, `.deleted`                                                 | web                                                  | `name`, `enabled`                                                                              |
+| `automation.execution.resolved`                                                                    | web                                                  | `choice`, `outcome`, `ruleId`                                                                  |
+| `community.connected`                                                                              | web (`selectCommunity`, only when something changed) | `guildId`, `role`, `previousRole`, `communityCreated`                                          |
+
+Metadata values are scalars only. Moderation reasons and correction notes are
+stored in the audit event and shown to owners, administrators and moderators of
+that community, so they should not contain secrets. Bot logs carry case id,
+community id, action, status and error code only: never the reason, usernames,
+message content or tokens.
+
+**Limits.** No ban, kick, role or message action; no content moderation or
+auto-moderation; no direct message to the target; no member search (the target is a
+user id, copied with Developer Mode); a warning needs the bot online because it
+verifies membership; the bot's role must be above the target's. The case list is
+limited to 100 pages of 25. Not verified against a real server yet: see
+[PROGRESS.md](PROGRESS.md) (Phase 7).
 
 ## Why no monorepo
 

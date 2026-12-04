@@ -9,6 +9,7 @@ import {
   SENDABLE_CHANNEL_TYPES,
 } from "@/lib/automations";
 import { startOfUtcDay } from "@/lib/utc-day";
+import { recordAudit, userActor } from "@/server/audit";
 import { getActiveCommunity, type UserCommunity } from "@/server/communities";
 import { getDb } from "@/server/db";
 import { canManageAutomations } from "./access";
@@ -120,22 +121,50 @@ export async function saveRule(
       actionType: "SEND_CHANNEL_MESSAGE" as const,
       actionConfig: action,
     };
-    if (ruleId === null) {
-      // shortcut: count-then-create can overshoot the cap by a request or two
-      // under a race; it is a guard rail, not a quota. Upgrade if it matters.
-      const count = await db.automationRule.count({ where: { communityId } });
-      if (count >= MAX_RULES_PER_COMMUNITY) return fail("limit_reached");
-      await db.automationRule.create({
-        data: { ...data, communityId, createdById: userId },
-      });
-    } else {
-      const { count } = await db.automationRule.updateMany({
-        where: { id: ruleId, communityId },
-        data,
-      });
-      if (count === 0) return fail("not_found");
-    }
-    return OK;
+    // The rule write and its audit event commit together or not at all. The
+    // metadata never carries the message text.
+    return await db.$transaction(async (tx) => {
+      let entityId: string;
+      if (ruleId === null) {
+        // shortcut: count-then-create can overshoot the cap by a request or two
+        // under a race; it is a guard rail, not a quota. Upgrade if it matters.
+        const count = await tx.automationRule.count({ where: { communityId } });
+        if (count >= MAX_RULES_PER_COMMUNITY) return fail("limit_reached");
+        const created = await tx.automationRule.create({
+          data: { ...data, communityId, createdById: userId },
+          select: { id: true },
+        });
+        entityId = created.id;
+      } else {
+        const { count } = await tx.automationRule.updateMany({
+          where: { id: ruleId, communityId },
+          data,
+        });
+        if (count === 0) return fail("not_found");
+        entityId = ruleId;
+      }
+      await recordAudit(
+        {
+          communityId,
+          actor: await userActor(userId, tx),
+          action:
+            ruleId === null
+              ? "automation.rule.created"
+              : "automation.rule.updated",
+          entityType: "automation_rule",
+          entityId,
+          metadata: {
+            name,
+            enabled,
+            threshold: trigger.threshold,
+            triggerChannelId: trigger.channelId,
+            actionChannelId: action.channelId,
+          },
+        },
+        tx,
+      );
+      return OK;
+    });
   } catch (error) {
     // The unique (community, name) index also rejects a double submit.
     return isUniqueViolation(error)
@@ -152,11 +181,32 @@ export async function setRuleEnabled(
   try {
     const auth = await authorize(userId);
     if (auth.error) return auth.error;
-    const { count } = await getDb().automationRule.updateMany({
-      where: { id: ruleId, communityId: auth.community.id },
-      data: { enabled },
+    const communityId = auth.community.id;
+    return await getDb().$transaction(async (tx) => {
+      const { count } = await tx.automationRule.updateMany({
+        where: { id: ruleId, communityId },
+        data: { enabled },
+      });
+      if (count === 0) return fail("not_found");
+      const rule = await tx.automationRule.findFirst({
+        where: { id: ruleId, communityId },
+        select: { name: true },
+      });
+      await recordAudit(
+        {
+          communityId,
+          actor: await userActor(userId, tx),
+          action: enabled
+            ? "automation.rule.enabled"
+            : "automation.rule.disabled",
+          entityType: "automation_rule",
+          entityId: ruleId,
+          metadata: { name: rule?.name ?? null, enabled },
+        },
+        tx,
+      );
+      return OK;
     });
-    return count === 0 ? fail("not_found") : OK;
   } catch {
     return fail("db_error");
   }
@@ -170,10 +220,32 @@ export async function deleteRule(
   try {
     const auth = await authorize(userId);
     if (auth.error) return auth.error;
-    const { count } = await getDb().automationRule.deleteMany({
-      where: { id: ruleId, communityId: auth.community.id },
+    const communityId = auth.community.id;
+    return await getDb().$transaction(async (tx) => {
+      const rule = await tx.automationRule.findFirst({
+        where: { id: ruleId, communityId },
+        select: { name: true, enabled: true },
+      });
+      const { count } = await tx.automationRule.deleteMany({
+        where: { id: ruleId, communityId },
+      });
+      if (count === 0) return fail("not_found");
+      await recordAudit(
+        {
+          communityId,
+          actor: await userActor(userId, tx),
+          action: "automation.rule.deleted",
+          entityType: "automation_rule",
+          entityId: ruleId,
+          metadata: {
+            name: rule?.name ?? null,
+            enabled: rule?.enabled ?? null,
+          },
+        },
+        tx,
+      );
+      return OK;
     });
-    return count === 0 ? fail("not_found") : OK;
   } catch {
     return fail("db_error");
   }
@@ -205,6 +277,7 @@ export async function resolveExecution(
         resolvedAt: true,
         windowStart: true,
         attempts: true,
+        ruleId: true,
       },
     });
     if (!row) return fail("not_found");
@@ -214,23 +287,40 @@ export async function resolveExecution(
 
     const decision = { resolvedAt: now, resolvedById: userId };
     let data: Prisma.AutomationExecutionUpdateManyMutationInput = decision;
+    let outcome = "reviewed_only";
     if (choice === "sent") {
       data = { ...decision, status: "SUCCEEDED" };
+      outcome = "marked_sent";
     } else if (row.windowStart.getTime() === startOfUtcDay(now).getTime()) {
       if (row.attempts >= MAX_SEND_ATTEMPTS) return fail("cannot_retry");
       data = { ...decision, status: "FAILED", retryable: true };
+      outcome = "retry_allowed";
     }
-    // Conditional, so two administrators cannot both decide.
-    const { count } = await db.automationExecution.updateMany({
-      where: {
-        id: executionId,
-        communityId,
-        status: "UNCERTAIN",
-        resolvedAt: null,
-      },
-      data,
+    return await db.$transaction(async (tx) => {
+      // Conditional, so two administrators cannot both decide.
+      const { count } = await tx.automationExecution.updateMany({
+        where: {
+          id: executionId,
+          communityId,
+          status: "UNCERTAIN",
+          resolvedAt: null,
+        },
+        data,
+      });
+      if (count === 0) return fail("already_resolved");
+      await recordAudit(
+        {
+          communityId,
+          actor: await userActor(userId, tx),
+          action: "automation.execution.resolved",
+          entityType: "automation_execution",
+          entityId: executionId,
+          metadata: { choice, outcome, ruleId: row.ruleId },
+        },
+        tx,
+      );
+      return OK;
     });
-    return count === 0 ? fail("already_resolved") : OK;
   } catch {
     return fail("db_error");
   }

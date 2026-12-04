@@ -51,6 +51,7 @@ export function createFakeDb() {
     communities: [] as CommunityRow[],
     memberships: [] as MembershipRow[],
     users: [] as UserRow[],
+    auditEvents: [] as Dict[],
   };
   const hooks = {
     /** Called at the start of every community upsert; may throw. */
@@ -123,7 +124,22 @@ export function createFakeDb() {
         return { ...row };
       },
     },
+    auditEvent: {
+      create: async ({ data }: { data: Dict }) => {
+        state.auditEvents.push({ id: nextId("aud"), ...data });
+        return { id: String(seq) };
+      },
+    },
     user: {
+      // A real user row always exists; unknown ids get a derived identity.
+      findUniqueOrThrow: async ({ where }: { where: { id: string } }) => {
+        const row = state.users.find((u) => u.id === where.id);
+        return {
+          discordId: `discord_${where.id}`,
+          username: row?.username ?? where.id,
+          displayName: row?.displayName ?? null,
+        };
+      },
       update: async ({
         where,
         data,

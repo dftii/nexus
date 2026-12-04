@@ -1,6 +1,7 @@
 import "server-only";
 
 import { CommunityRole } from "@/generated/prisma/enums";
+import { recordAudit, userActor } from "@/server/audit";
 import { getDb } from "@/server/db";
 import { snowflakeSchema } from "@/server/discord/api";
 import { getEligibleGuilds, type EligibleGuild } from "@/server/discord/guilds";
@@ -57,6 +58,26 @@ async function persist(userId: string, guild: EligibleGuild, now: Date) {
       create: { userId, communityId: community.id, role, lastVerifiedAt: now },
       update: { role, lastVerifiedAt: now },
     });
+    // Audited only when something changed: a new community, a new membership or
+    // a different role. Re-selecting the same guild is a no-op.
+    if (!existing || !membership || membership.role !== role) {
+      await recordAudit(
+        {
+          communityId: community.id,
+          actor: await userActor(userId, tx),
+          action: "community.connected",
+          entityType: "community",
+          entityId: community.id,
+          metadata: {
+            guildId: guild.id,
+            role,
+            previousRole: membership?.role ?? null,
+            communityCreated: !existing,
+          },
+        },
+        tx,
+      );
+    }
     return community.id;
   });
 }

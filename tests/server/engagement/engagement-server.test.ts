@@ -6,20 +6,31 @@ const mocks = vi.hoisted(() => ({
   upsert: vi.fn(),
   findMany: vi.fn(),
   groupBy: vi.fn(),
+  auditCreate: vi.fn(),
 }));
 vi.mock("@/server/communities", () => ({
   getActiveCommunity: mocks.getActiveCommunity,
 }));
-vi.mock("@/server/db", () => ({
-  getDb: () => ({
+vi.mock("@/server/db", () => {
+  const db = {
     communityEngagementSettings: {
       findUnique: mocks.findUnique,
       upsert: mocks.upsert,
     },
     communityMemberExperience: { findMany: mocks.findMany },
     communityMemberDailyExperience: { groupBy: mocks.groupBy },
-  }),
-}));
+    user: {
+      findUniqueOrThrow: async () => ({
+        discordId: "900000000000000001",
+        username: "ana",
+        displayName: "Ana",
+      }),
+    },
+    auditEvent: { create: mocks.auditCreate },
+    $transaction: async (fn: (tx: unknown) => unknown) => fn(db),
+  };
+  return { getDb: () => db };
+});
 
 import { DEFAULT_ENGAGEMENT_SETTINGS } from "@/lib/engagement";
 import { canManageEngagement } from "@/server/engagement/access";
@@ -104,6 +115,7 @@ describe("saveEngagementSettings", () => {
         code: "forbidden",
       });
       expect(mocks.upsert).not.toHaveBeenCalled();
+      expect(mocks.auditCreate).not.toHaveBeenCalled();
     },
   );
 
@@ -134,6 +146,7 @@ describe("saveEngagementSettings", () => {
       ]);
     }
     expect(mocks.upsert).not.toHaveBeenCalled();
+    expect(mocks.auditCreate).not.toHaveBeenCalled();
   });
 
   it("writes to the session's community and sets enabledAt on first enable", async () => {
@@ -144,6 +157,52 @@ describe("saveEngagementSettings", () => {
       where: { communityId: "com_1" },
       create: { communityId: "com_1", enabled: true, enabledAt: NOW },
     });
+  });
+
+  it("records one audit event with the new and previous values", async () => {
+    mocks.findUnique.mockResolvedValue({
+      enabled: false,
+      enabledAt: null,
+      xpPerMessage: 5,
+      cooldownSeconds: 30,
+      dailyXpCap: 200,
+    });
+    await saveEngagementSettings("u1", VALID, NOW);
+    expect(mocks.auditCreate).toHaveBeenCalledOnce();
+    expect(mocks.auditCreate.mock.calls[0]![0].data).toMatchObject({
+      communityId: "com_1",
+      actorType: "USER",
+      actorUserId: "u1",
+      actorDiscordId: "900000000000000001",
+      actorName: "Ana",
+      action: "xp.settings.updated",
+      entityType: "community",
+      entityId: "com_1",
+      metadata: {
+        enabled: true,
+        xpPerMessage: 10,
+        cooldownSeconds: 60,
+        dailyXpCap: 500,
+        previousEnabled: false,
+        previousXpPerMessage: 5,
+        previousCooldownSeconds: 30,
+        previousDailyXpCap: 200,
+      },
+    });
+  });
+
+  it("does not audit a re-save that changes nothing", async () => {
+    mocks.findUnique.mockResolvedValue({
+      enabled: true,
+      enabledAt: NOW,
+      xpPerMessage: 10,
+      cooldownSeconds: 60,
+      dailyXpCap: 500,
+    });
+    expect(await saveEngagementSettings("u1", VALID, NOW)).toEqual({
+      status: "ok",
+    });
+    expect(mocks.auditCreate).not.toHaveBeenCalled();
   });
 
   it("maps a database failure to db_error without details", async () => {

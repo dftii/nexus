@@ -81,8 +81,9 @@ confirm is marked `UNCERTAIN`, never resent automatically, and left to an
 administrator. The bot evaluates enabled rules every 60 s, only for
 allowlisted communities. `/automations` (owners and administrators only) has the
 rule list, the editor and the latest 50 executions. The invite now also asks for
-Send Messages (permissions `3072`); servers that already have the bot must
-re-authorize it or grant the role that permission.
+Send Messages (`3072` at the time; Phase 7 later added Moderate Members, see
+below); servers that already have the bot must re-authorize it or grant the role
+that permission.
 
 Status: code, migration `20261031000000_automations` and UI states are done, with
 mocked tests plus integration tests for a disposable PostgreSQL (`npm run
@@ -123,11 +124,44 @@ backfilling XP from before XP was enabled, a per-message XP ledger, pruning old
 daily XP rows, encrypting stored Discord tokens, periodic permission
 re-verification.
 
-## Phase 7 - Moderation and audit logs
+## Phase 7 - Moderation and NEXUS audit trail (implemented and tested, pending live check)
 
-Moderation actions (warn, timeout, kick, ban), case history, audit log of
-actions taken from NEXUS and by the bot, permission-gated by community role.
-(Moved from Phase 6 when engagement was built first.)
+A deliberately small moderation tool plus an audit trail of what NEXUS did.
+Owners and administrators can issue a **warning** (a recorded case; the bot
+only confirms the user is a member), a **timeout** (60 seconds to 28 days, with a
+confirmation step) and a **timeout removal** from `/moderation`; moderators can
+view everything but not act; members are denied. The target is entered as a
+Discord user id (no member search). The web app queues a `PENDING` case; the bot
+checks it (allowlist, Moderate Members, target is a member, not the owner or an
+Administrator, bot role above the target) and applies it through Discord. Each
+request is idempotent (a request id, one in-flight timeout or removal per member,
+conditional claims). A result Discord did not confirm is `UNCERTAIN`, never
+re-executed: the bot reads the member back once, and an owner or administrator
+can mark it **Applied** or **Not applied**. `/moderation/audit` shows NEXUS's own
+**append-only audit trail**: moderation requests and results, resolutions and
+corrections, XP settings changes, automation rule changes and resolutions, and a
+community being connected. It is not Discord's Audit Log, and actions taken
+directly in Discord are not in it. The invite now also asks for **Moderate
+Members** (permissions `1099511630848`); servers that already have the bot must
+re-authorize it or grant the role that permission and keep the role above the
+members it must time out. The Gateway intents are unchanged.
+
+Also in this phase: Next.js 16.4.3 to 16.5.0 and a dependency audit for published
+security advisories (ADR-052). Navigation: Moderation is **available** (phase 7).
+
+Status: code, migration `20261204120000_moderation` and UI states are done, with
+mocked tests plus integration tests for a disposable PostgreSQL (`npm run
+test:db`). The live bot and a real timeout in CAPTURAS were **not** run by an
+agent; see [PROGRESS.md](PROGRESS.md). Phase 7 is closed once the manual test
+plan in `src/bot/README.md` (Moderation) passes. NEXUS is **not
+production-ready**.
+
+Out of Phase 7 on purpose: ban, kick, role changes and message deletion, content
+moderation and auto-moderation, direct messages to the target, member search or
+autocomplete (needs the members intent), reading Discord's Audit Log (needs View
+Audit Log and the `GuildModeration` intent), appeals and moderator notes beyond
+the correction note, encrypting stored Discord tokens (still deferred), periodic
+permission re-verification, upgrading to Prisma 8 (still a release candidate).
 
 ## Phase 8 - Optional AI insights
 

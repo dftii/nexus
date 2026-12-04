@@ -86,6 +86,10 @@ describe.skipIf(!hasTestDatabase)("leaderboard web side (PostgreSQL)", () => {
     );
     A = a!.id;
     B = b!.id;
+    // The acting user: the audit event snapshots their Discord identity.
+    await db.user.create({
+      data: { id: "u", discordId: "d_u", username: "u", displayName: "Una" },
+    });
     viewAs(A, "OWNER");
   });
 
@@ -263,6 +267,50 @@ describe.skipIf(!hasTestDatabase)("leaderboard web side (PostgreSQL)", () => {
         dailyXpCap: 300,
         enabledAt: NOW,
       });
+    });
+
+    const audits = (communityId: string) =>
+      db.auditEvent.findMany({
+        where: { communityId },
+        orderBy: { createdAt: "asc" },
+      });
+
+    it("writes one audit event per real change, none for a no-op re-save", async () => {
+      await saveEngagementSettings("u", input(), NOW);
+      await saveEngagementSettings("u", input(), NOW); // identical: no event
+      await saveEngagementSettings("u", input({ dailyXpCap: "400" }), NOW);
+      const events = await audits(A);
+      expect(events).toHaveLength(2);
+      expect(events[0]).toMatchObject({
+        actorType: "USER",
+        actorUserId: "u",
+        actorDiscordId: "d_u",
+        actorName: "Una",
+        action: "xp.settings.updated",
+        entityType: "community",
+        entityId: A,
+        metadata: {
+          enabled: true,
+          xpPerMessage: 15,
+          cooldownSeconds: 30,
+          dailyXpCap: 300,
+          previousEnabled: null,
+          previousDailyXpCap: null,
+        },
+      });
+      expect(events[1]!.metadata).toMatchObject({
+        dailyXpCap: 400,
+        previousDailyXpCap: 300,
+      });
+      expect(await audits(B)).toEqual([]);
+    });
+
+    it("writes no audit event when the save is rejected", async () => {
+      viewAs(A, "MODERATOR");
+      await saveEngagementSettings("u", input(), NOW);
+      viewAs(A, "OWNER");
+      await saveEngagementSettings("u", input({ xpPerMessage: "0" }), NOW);
+      expect(await db.auditEvent.count()).toBe(0);
     });
 
     it("keeps enabledAt on a re-save while already enabled", async () => {

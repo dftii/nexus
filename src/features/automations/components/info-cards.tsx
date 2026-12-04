@@ -87,16 +87,19 @@ export function PermissionsPanel({
         </CardTitle>
         <CardDescription>
           To post, the bot needs View Channels and Send Messages in the target
-          channel. It asks for nothing else.
+          channel. To time members out it also needs Moderate Members. It asks
+          for nothing else.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-3 text-sm">
         <p className="text-muted-foreground">
-          If the bot was added before automations existed, it does{" "}
+          If the bot was added before these features existed, it does{" "}
           <strong className="font-medium text-foreground">not</strong> have Send
-          Messages yet: changing the invite link does not change servers it is
-          already in. Open the invite link again to re-authorize it, or give the
-          NEXUS bot role Send Messages in Server Settings. Channel permission
+          Messages or Moderate Members yet: changing the invite link does not
+          change servers it is already in. Open the invite link again to
+          re-authorize it, or give the NEXUS bot role the missing permission in
+          Server Settings. To time a member out, the bot&apos;s role must also
+          sit above that member&apos;s highest role. Channel permission
           overrides can still deny it in a specific channel, in which case the
           rule fails with a clear message instead of posting.
         </p>

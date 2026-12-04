@@ -4,16 +4,23 @@
  * sign-in URL; the client secret and the bot token never reach this module.
  */
 
+import { PermissionFlagsBits } from "discord-api-types/v10";
+
 /**
- * Permission bits requested for the bot: `VIEW_CHANNEL` (1 << 10 = 1024), so
- * the Gateway delivers message events for the channels it can see, plus
- * `SEND_MESSAGES` (1 << 11 = 2048), which Phase 5 automations need to post
- * their fixed message. Nothing else: no Manage *, no Administrator, no
- * mentions of @everyone, and the invite does not ask for the
- * `applications.commands` scope. Changing this URL does not change servers the
- * bot is already in: those must re-authorize or grant the role the permission.
+ * Permission bits requested for the bot: View Channels (so the Gateway
+ * delivers message events for the channels it can see), Send Messages (Phase 5
+ * automations post their fixed message) and Moderate Members (Phase 7
+ * timeouts). Nothing else: no Manage *, no Administrator, no Kick/Ban, no View
+ * Audit Log, and the invite does not ask for the `applications.commands`
+ * scope. Moderate Members is bit 40, beyond 32-bit integers, hence a bigint
+ * (sent as a decimal string). Changing this URL does not change servers the
+ * bot is already in: those must re-authorize, or an admin gives the bot's role
+ * the permission.
  */
-export const BOT_INVITE_PERMISSIONS = 3072;
+export const BOT_INVITE_PERMISSIONS =
+  PermissionFlagsBits.ViewChannel |
+  PermissionFlagsBits.SendMessages |
+  PermissionFlagsBits.ModerateMembers;
 
 const AUTHORIZE_URL = "https://discord.com/oauth2/authorize";
 
@@ -40,7 +47,7 @@ export function buildBotInviteUrl({
   const params = new URLSearchParams({
     client_id: clientId,
     scope: "bot",
-    permissions: String(BOT_INVITE_PERMISSIONS),
+    permissions: BOT_INVITE_PERMISSIONS.toString(),
     guild_id: guildId,
     disable_guild_select: "true",
   });

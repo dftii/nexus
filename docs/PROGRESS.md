@@ -1,6 +1,6 @@
 # Progress
 
-Last updated: 2026-12-04 (Phase 6: XP, levels and `/leaderboard`).
+Last updated: 2026-12-04 (Phase 7: moderation and the NEXUS audit trail, plus the Next.js 16.5.0 security upgrade).
 
 Legend used below: **verified** = a real command or a real run observed the
 behaviour; **mocked** = covered by automated tests that replace Discord (and
@@ -99,7 +99,7 @@ migrate status` are clean.
 
 The developer started the bot with `npm run bot:start`; agents never started it.
 
-- **Invite:** the Overview's Invite bot link installed the bot in CAPTURAS with the View Channels permission; Discord listed it as offline until the process started.
+- **Invite:** the Overview's Invite bot link installed the bot in CAPTURAS with the View Channels permission (the only one the link asked for at that time, `permissions=1024`); Discord listed it as offline until the process started.
 - **Gateway and installation:** the bot connected, Discord showed it online and the Overview switched to "Bot online" with a fresh heartbeat (auto refresh, no reload).
 - **Ingestion:** 8 messages sent in CAPTURAS were stored: 8 rows, 8 distinct message ids, 1 author. `message_events` has only `id`, `community_id`, `discord_message_id`, `discord_guild_id`, `discord_channel_id`, `author_discord_id`, `occurred_at`, `created_at`; no content column. The Overview showed the counts and the recent list.
 - **Offline:** after the process stopped, the Overview showed "Bot installed · offline" once the last heartbeat was older than 3 minutes, keeping the recorded metrics.
@@ -267,7 +267,7 @@ filled in from real output, never assumed.
 - Pure rule definitions (`src/lib/automations.ts`): the Zod schemas (threshold
   bounds, channel ids as snowflakes, text 1-2000 characters trimmed, name length),
   `executionKey` as `<ruleId>:<YYYY-MM-DD>` in UTC, the error codes.
-- Invite URL: `permissions=3072` (View Channels + Send Messages), no secret.
+- Invite URL: `permissions=3072` (View Channels + Send Messages), no secret. (Phase 5 value; Phase 7 changed it to `1099511630848`, see below.)
 - Evaluator (`tests/bot/automation-evaluator.test.ts`, fake repository, fake
   sender, fake clock): the threshold and the optional channel filter, one claim per
   rule and day (a lost claim sends nothing), `decideExecution` for every status
@@ -320,7 +320,8 @@ the manual test plan in [src/bot/README.md](../src/bot/README.md#automations-pha
   restarted afterwards.
 - PENDING: the bot re-authorized with Send Messages (invite link, or the role
   permission) and the permissions Discord lists are only View Channels and Send
-  Messages.
+  Messages. (Phase 5 plan; since Phase 7 the link also lists Moderate Members, so
+  the list to expect now is View Channels, Send Messages and Moderate Members.)
 - PENDING: a rule with threshold 1-3 and a target channel created in `/automations`.
 - PENDING: after that many messages, within 60 s a message appears in the target
   channel, `automation_executed` logs `SUCCEEDED` and the history shows `SUCCEEDED`
@@ -502,6 +503,181 @@ only.
   rest is still deferred.
 - Periodic permission re-verification of memberships is still not done.
 
+## Phase 7
+
+Moderation (warnings, timeouts and timeout removals, case history,
+`UNCERTAIN` reconciliation), the NEXUS audit trail (`/moderation/audit`), the
+Moderate Members bot permission and, before it, a Next.js security upgrade.
+Entries marked **PENDING** have not been run or recorded yet; they are filled in
+from real output, never assumed. **Nothing in this phase has been observed against
+live Discord**: agents never start the bot. NEXUS is not production-ready.
+
+### Next.js security preflight (2026-12-04)
+
+Before starting Phase 7 the dependencies were checked against published advisories
+(decision: [ADR-052](DECISIONS.md#adr-052)).
+
+| Change                                                                                                                                       | Result                                                                                                                                                                                |
+| -------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `next` and `eslint-config-next` 16.4.3 -> **16.5.0** (latest stable 16.x)                                                                    | Fixes GHSA-pc58-hwjq-p385, GHSA-mfr8-8qww-v76h, GHSA-vc7v-qv4w-wrv8, GHSA-7qx7-33qx-rqx2, GHSA-f3mh-rxg3-f5g2, GHSA-rhh4-g77r-r9qj and GHSA-vvgp-ww4w-46vf (all fixed in 16.4.5)      |
+| GHSA-pc58-hwjq-p385 (cross-client response injection when a fetched response is forwarded to several clients)                                | Not applicable to NEXUS: no route handler or middleware returns a fetched `Response`. Upgraded anyway                                                                                 |
+| Transitive: `ws` -> 8.23.1 (GHSA-37g9-w4hg-h9qr), `cross-spawn` -> 7.1.2 (GHSA-ghv9-86vm-4v8m), `minimatch` and `typescript-eslint` packages | Fixed by `npm audit fix`                                                                                                                                                              |
+| `effect` 3.20.0, pinned by `@prisma/config` 7.10.1 (GHSA-7589-6fvf-x4pw, ReDoS in `Schema.TemplateLiteral`)                                  | **Left, documented.** Prisma CLI at development time only; the only fix offered is downgrading to Prisma 6 (breaking). The only newer Prisma, 8.0.0, is a release candidate (ADR-005) |
+| Typecheck, lint, tests (730 passed) and `npm run build` before and after the upgrade                                                         | Passed both times                                                                                                                                                                     |
+
+### Verified (a real command or run observed it)
+
+| Item                                                                                                                                                                   | How                                                                                                                                                                                         |
+| ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Migration `20261204120000_moderation` applies (additive): two tables, three enums, indexes, foreign keys and the hand-written CHECK, partial unique index and triggers | 2026-12-04: applied to the dev database and `nexus_test` (plus temporary per-agent test databases, since dropped); `prisma validate` passes and `migrate diff --exit-code` reports no drift |
+| Lint and typecheck pass                                                                                                                                                | 2026-12-04: `npm run lint` and `npx tsc --noEmit` clean                                                                                                                                     |
+| `npm test` (unit and component tests; integration suites skipped)                                                                                                      | 2026-12-04: 945 passed, 184 skipped (85 files)                                                                                                                                              |
+| Integration tests pass against a real PostgreSQL (`moderation-executor.int.test.ts`, `moderation-web.int.test.ts`, `audit-web.int.test.ts`, others)                    | 2026-12-04: `npm run test:db`, 11 files, 184 passed                                                                                                                                         |
+| Production build passes                                                                                                                                                | 2026-12-04: `npm run build` passes on Next.js 16.5.0 (routes `/moderation`, `/moderation/cases/[id]`, `/moderation/audit`)                                                                  |
+
+The integration suites run against `nexus_test` as in Phase 4; apply the new
+migration to it before `npm run test:db`. They exercise the real database
+guarantees (unique request id, one active request per member, immutable request
+fields, append-only audit rows, completion and audit event in one transaction,
+concurrent claims and resolutions) with a **fake Discord**.
+
+### Mocked (automated tests with fakes)
+
+- Shared rules (`tests/lib/moderation.test.ts`, `moderation-params.test.ts`,
+  `audit-params.test.ts`): the request schema (user id, reason sanitizing and 3 to
+  512 characters, duration 60 to 2,419,200 seconds only for timeouts), the error
+  code texts, list filters and pages falling back to the default on anything
+  invalid.
+- Invite URL (`tests/lib/discord-invite.test.ts`): `permissions=1099511630848`
+  built as a bigint from `PermissionFlagsBits`, `scope=bot`, no secret, invalid ids
+  give null.
+- Executor (`tests/bot/moderation-executor.test.ts`, fake repository and fake
+  Discord): WARN with no Discord write; TIMEOUT storing `timeoutUntil` before the
+  write; TIMEOUT_REMOVE on a live timeout and on a member who is not timed out; the
+  checks before any write (member missing, network error on the read, Moderate
+  Members missing, guild unavailable, the bot as target, guild outside the
+  allowlist, expired request, lost claim); write outcomes (429, 5xx and network
+  errors as `UNCERTAIN`, an adapter that throws, an `UNCERTAIN` case never picked
+  up again); retries bounded in attempts and delay; stale `RUNNING` to `UNCERTAIN
+INTERRUPTED`; read-only verification (applied, not applied, no stored end,
+  member gone, transient error, only allowlisted guilds); logs without the reason
+  or the username.
+- discord.js adapter (`tests/bot/moderation-discord.test.ts`): permission bit read
+  from the cache, the forced REST fetch, owner, Administrator and role-position
+  facts, the write calls (`disableCommunicationUntil`, `timeout(null)`), and the
+  error classification tables for reads and writes.
+- Web server (`tests/server/moderation`, `tests/server/audit`,
+  `tests/server/communities/select.test.ts`, the automations and engagement
+  mutation tests): the case and its audit event in one transaction from the session
+  community, the same request id returning the same case, "in progress", resolve
+  and correction rules, roles (a moderator cannot act), scoped queries and filters,
+  audit hooks for XP settings, automation rules (without message text) and
+  `community.connected`.
+- UI (`tests/app/moderation-page.test.tsx`, `audit-page.test.tsx`,
+  `tests/features/moderation/create-case-form.test.tsx`, navigation, empty-state
+  and install-panel tests): the page gate (members denied, moderators read-only),
+  the form (how to copy a user id, validation, confirmation step for timeouts and
+  removals, custom duration limits, a fresh request id after success), the offline
+  notice, the audit filters, and Moderation shown as available in the navigation.
+- Integration tests (above): real PostgreSQL with a fake Discord; see the counts
+  row.
+
+### Verified live against Discord (CAPTURAS, `npm run bot:start` started by the developer)
+
+All **PENDING**: agents never start the bot. The procedure is the manual test plan
+in [src/bot/README.md](../src/bot/README.md#moderation-phase-7), **CAPTURAS only**.
+Never use the friends' server ("Gestión de Protocolos Nacionales"), which already
+has its own moderation bot (dfti.security).
+
+1. PENDING: update the bot's permissions. Either re-invite with the new link from
+   the dashboard (Discord lists View Channels, Send Messages and Moderate Members),
+   or in Server Settings -> Roles -> the NEXUS role, turn on Moderate Members. Then
+   drag the NEXUS bot role **above** the role of the test member.
+2. PENDING: `npm run db:deploy` if the migration is not applied on this machine;
+   restart `npm run dev` and, in another terminal, `npm run bot:start` (a stale
+   Prisma client does not know the new tables).
+3. PENDING: as owner or administrator, issue a **warning** to a test account by its
+   user id (Developer Mode -> Copy User ID); the case goes `PENDING` to
+   `SUCCEEDED` within about 5 seconds and shows the member's username.
+4. PENDING: the warning appears in the case list, in its case detail and in
+   `/moderation/audit` (`moderation.warn.requested`, then
+   `moderation.case.succeeded` by the bot).
+5. PENDING: a **60 second timeout** on a test user; the form asks for a second
+   confirmation that repeats target, duration and reason.
+6. PENDING: in Discord the member shows the timeout and cannot send messages; the
+   server's own Audit Log shows `NEXUS case <id>: <reason>`.
+7. PENDING: **remove the timeout** from NEXUS (a new request on the same member).
+8. PENDING: in Discord the timeout is gone and the member can write again.
+9. PENDING: target a member whose highest role is **above** the bot's: the case
+   fails with `ROLE_HIERARCHY` and a readable message.
+10. PENDING: turn Moderate Members **off** on the bot role and retry a timeout: the
+    case fails with `MISSING_PERMISSIONS`. Turn it **back on** afterwards.
+11. PENDING: the failed cases show their error in the list and in the detail, and
+    the audit trail has `moderation.case.failed` for each.
+12. PENDING: **double click** the submit button, or submit twice, and send a second
+    timeout request for a member whose first one is still pending: only one case and
+    one Discord action exist.
+13. PENDING: the bot's terminal logs contain no reason text, no usernames, no
+    message content and no tokens (only case id, community id, action, status and
+    error code).
+
+Optional, if it can be provoked safely: an `UNCERTAIN` case (stop the bot while a
+case is `RUNNING`), its read-only verification, and the **Applied** / **Not
+applied** buttons.
+
+### Not verified
+
+- Everything under "Verified live" above: not one timeout, warning or audit event
+  has been produced against a real Discord server.
+- The exact permission list on Discord's authorize page and what a
+  re-authorization shows for an existing install.
+- Real Discord behaviour for the error classification: the HTTP status and code
+  paths are tested with constructed `DiscordAPIError` objects, not with real
+  responses (including the 403 / 50013 case for hierarchy and the rate-limit path).
+- The 1 second tolerance when verifying an `UNCERTAIN` timeout against Discord's
+  rounded `communication_disabled_until`.
+- Two bot processes at once: the conditional claims are tested with concurrent
+  calls on one database, not with two real processes.
+- A timeout of a real member whose roles change between the check and the write.
+- Moderation and audit pages at mobile width and with a screen reader; no axe or
+  Lighthouse audit.
+- Behaviour and cost with a large number of cases or audit events: no volume or
+  performance measurement.
+- The Next.js 16.5.0 upgrade beyond typecheck, lint, tests and the production
+  build: no manual pass through the running app was recorded.
+
+### Known gaps and follow-ups
+
+- Supported actions are warning, timeout and timeout removal only. No ban, kick,
+  role change or message deletion, no content moderation or auto-moderation, no
+  direct message to the target (a warning is a record only), no member search (the
+  target is a user id; a search needs the members intent).
+- A warning needs the bot online, because the bot verifies the user is a member.
+- Timeouts need the bot role above the target and Moderate Members; the owner and
+  members with Administrator cannot be timed out. Servers that installed the bot
+  before Phase 7 must re-authorize it or grant the role Moderate Members.
+- A request the bot has not started within 10 minutes is `FAILED`
+  `REQUEST_EXPIRED` and never executed.
+- An `UNCERTAIN` case is never re-executed by the bot; a person decides (or the
+  read-only verification settles it). A verified "not applied" still waits for a
+  person.
+- The audit trail contains only what NEXUS did. Anything done directly in Discord
+  or by another bot (for example dfti.security) is not in it, and there is no View
+  Audit Log permission or `GuildModeration` intent.
+- The audit trail is append-only through database triggers: `TRUNCATE` is not
+  blocked and a database superuser can bypass the triggers. A community with audit
+  events cannot be deleted by cascade (NEXUS never deletes communities). No
+  retention, hash chain or export. Reasons and correction notes are visible to all
+  who may view the trail.
+- Case list capped at 100 pages of 25; audit trail at 200 pages of 25 (filter by
+  date to go further).
+- Gateway intents are unchanged (`Guilds`, `GuildMessages`).
+- **Deferred:** encrypting the stored Discord OAuth tokens in `accounts` (still
+  plain text, Auth.js adapter default), periodic permission re-verification of
+  memberships, and Prisma 8 (still a release candidate, so the `effect` advisory
+  above stays).
+- **NEXUS is not production-ready.**
+
 ## Not implemented yet (by design)
 
-Joins / leaves / voice / reactions (and the member growth, churn and cohort analytics that need them), further automation triggers and actions beyond the Phase 5 MVP (member joined, keywords, inactivity, role assignment, templates, dry-run), moderation, role rewards and public leaderboards for XP. See [PROJECT_PLAN.md](PROJECT_PLAN.md).
+Joins / leaves / voice / reactions (and the member growth, churn and cohort analytics that need them), further automation triggers and actions beyond the Phase 5 MVP (member joined, keywords, inactivity, role assignment, templates, dry-run), moderation beyond warnings and timeouts (ban, kick, role and message actions, content moderation, direct messages, member search), role rewards and public leaderboards for XP, reading Discord's own Audit Log. See [PROJECT_PLAN.md](PROJECT_PLAN.md).

@@ -2,6 +2,7 @@ import "server-only";
 
 import { engagementSettingsSchema } from "@/lib/engagement";
 import { getActiveCommunity } from "@/server/communities";
+import { recordAudit, userActor } from "@/server/audit";
 import { getDb } from "@/server/db";
 import { canManageEngagement } from "./access";
 import type { EngagementErrorCode, EngagementResult } from "./types";
@@ -41,22 +42,57 @@ export async function saveEngagementSettings(
       return fail("invalid", errors);
     }
 
-    const db = getDb();
-    const previous = await db.communityEngagementSettings.findUnique({
-      where: { communityId: community.id },
-      select: { enabled: true, enabledAt: true },
-    });
-    // shortcut: read-then-write; two simultaneous saves can only move enabledAt
-    // later (less XP, never more). Upgrade to a locked transaction if it matters.
-    const enabledAt = parsed.data.enabled
-      ? previous?.enabled && previous.enabledAt
-        ? previous.enabledAt
-        : now
-      : (previous?.enabledAt ?? null);
-    await db.communityEngagementSettings.upsert({
-      where: { communityId: community.id },
-      create: { communityId: community.id, ...parsed.data, enabledAt },
-      update: { ...parsed.data, enabledAt },
+    // The settings write and its audit event commit together or not at all.
+    await getDb().$transaction(async (tx) => {
+      const previous = await tx.communityEngagementSettings.findUnique({
+        where: { communityId: community.id },
+        select: {
+          enabled: true,
+          enabledAt: true,
+          xpPerMessage: true,
+          cooldownSeconds: true,
+          dailyXpCap: true,
+        },
+      });
+      // shortcut: read-then-write; two simultaneous saves can only move enabledAt
+      // later (less XP, never more). Upgrade to a locked transaction if it matters.
+      const enabledAt = parsed.data.enabled
+        ? previous?.enabled && previous.enabledAt
+          ? previous.enabledAt
+          : now
+        : (previous?.enabledAt ?? null);
+      await tx.communityEngagementSettings.upsert({
+        where: { communityId: community.id },
+        create: { communityId: community.id, ...parsed.data, enabledAt },
+        update: { ...parsed.data, enabledAt },
+      });
+      const unchanged =
+        previous !== null &&
+        previous.enabled === parsed.data.enabled &&
+        previous.xpPerMessage === parsed.data.xpPerMessage &&
+        previous.cooldownSeconds === parsed.data.cooldownSeconds &&
+        previous.dailyXpCap === parsed.data.dailyXpCap;
+      if (unchanged) return;
+      await recordAudit(
+        {
+          communityId: community.id,
+          actor: await userActor(userId, tx),
+          action: "xp.settings.updated",
+          entityType: "community",
+          entityId: community.id,
+          metadata: {
+            enabled: parsed.data.enabled,
+            xpPerMessage: parsed.data.xpPerMessage,
+            cooldownSeconds: parsed.data.cooldownSeconds,
+            dailyXpCap: parsed.data.dailyXpCap,
+            previousEnabled: previous?.enabled ?? null,
+            previousXpPerMessage: previous?.xpPerMessage ?? null,
+            previousCooldownSeconds: previous?.cooldownSeconds ?? null,
+            previousDailyXpCap: previous?.dailyXpCap ?? null,
+          },
+        },
+        tx,
+      );
     });
     return { status: "ok" };
   } catch {

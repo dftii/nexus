@@ -128,6 +128,7 @@ describe("authorization", () => {
       expect(fake.rules).toHaveLength(1);
       expect(fake.rules[0]!.enabled).toBe(true);
       expect(fake.executions[0]!.status).toBe("UNCERTAIN");
+      expect(fake.auditEvents).toHaveLength(0);
     },
   );
 
@@ -168,6 +169,41 @@ describe("saveRule: create", () => {
     });
   });
 
+  it("writes one audit event with allow-listed metadata and never the message text", async () => {
+    await saveRule("u1", null, input());
+    expect(fake.auditEvents).toHaveLength(1);
+    expect(fake.auditEvents[0]).toMatchObject({
+      communityId: "com_A",
+      actorType: "USER",
+      actorUserId: "u1",
+      actorDiscordId: "discord_u1",
+      action: "automation.rule.created",
+      entityType: "automation_rule",
+      entityId: fake.rules[0]!.id,
+      metadata: {
+        name: "Busy day",
+        enabled: true,
+        threshold: 100,
+        triggerChannelId: null,
+        actionChannelId: C_GENERAL,
+      },
+    });
+    expect(JSON.stringify(fake.auditEvents)).not.toContain("We hit 100");
+  });
+
+  it("rolls the rule back when its audit event cannot be written", async () => {
+    (
+      fake.db as { auditEvent: { create: () => Promise<never> } }
+    ).auditEvent.create = async () => {
+      throw new Error("audit down");
+    };
+    expect(await saveRule("u1", null, input())).toEqual({
+      status: "error",
+      code: "db_error",
+    });
+    expect(fake.rules).toHaveLength(0);
+  });
+
   it("accepts a trigger channel filter and an announcement channel target", async () => {
     const result = await saveRule(
       "u1",
@@ -204,6 +240,7 @@ describe("saveRule: create", () => {
       "trigger.threshold",
     ]);
     expect(fake.rules).toHaveLength(0);
+    expect(fake.auditEvents).toHaveLength(0);
   });
 
   it("rejects non-object input", async () => {
@@ -229,6 +266,7 @@ describe("saveRule: create", () => {
       fieldErrors: { "action.channelId": expect.any(String) },
     });
     expect(fake.rules).toHaveLength(0);
+    expect(fake.auditEvents).toHaveLength(0);
   });
 
   it("rejects a channel that cannot receive text messages", async () => {
@@ -269,6 +307,7 @@ describe("saveRule: create", () => {
       fieldErrors: { name: expect.any(String) },
     });
     expect(fake.rules).toHaveLength(1);
+    expect(fake.auditEvents).toHaveLength(1);
   });
 
   it("allows the same name in another community", async () => {
@@ -287,6 +326,7 @@ describe("saveRule: create", () => {
     expect(fake.rules.filter((r) => r.communityId === "com_A")).toHaveLength(
       MAX_RULES_PER_COMMUNITY,
     );
+    expect(fake.auditEvents).toHaveLength(1);
   });
 
   it("hides database internals", async () => {
@@ -308,6 +348,13 @@ describe("saveRule: update", () => {
     expect(result).toEqual({ status: "ok" });
     expect(fake.rules[0]).toMatchObject({ name: "New", enabled: false });
     expect(fake.rules[0]!.createdById).toBeUndefined();
+    expect(fake.auditEvents).toEqual([
+      expect.objectContaining({
+        action: "automation.rule.updated",
+        entityId: "r1",
+        metadata: expect.objectContaining({ name: "New", enabled: false }),
+      }),
+    ]);
   });
 
   it("treats another community's rule id as not found and leaves it untouched", async () => {
@@ -315,6 +362,7 @@ describe("saveRule: update", () => {
     const result = await saveRule("u1", "rB", input({ name: "Hijacked" }));
     expect(result).toEqual({ status: "error", code: "not_found" });
     expect(fake.rules[0]!.name).toBe("Theirs");
+    expect(fake.auditEvents).toHaveLength(0);
   });
 
   it("cannot rename onto another rule of the same community", async () => {
@@ -324,6 +372,7 @@ describe("saveRule: update", () => {
       code: "duplicate_name",
     });
     expect(fake.rules[1]!.name).toBe("Two");
+    expect(fake.auditEvents).toHaveLength(0);
   });
 
   it("can keep its own name", async () => {
@@ -351,12 +400,19 @@ describe("setRuleEnabled / deleteRule", () => {
     expect(fake.rules[0]!.enabled).toBe(false);
     expect(await setRuleEnabled("u1", "r1", true)).toEqual({ status: "ok" });
     expect(fake.rules[0]!.enabled).toBe(true);
+    expect(
+      fake.auditEvents.map((e) => [e.action, e.entityId, e.metadata]),
+    ).toEqual([
+      ["automation.rule.disabled", "r1", { name: "r1", enabled: false }],
+      ["automation.rule.enabled", "r1", { name: "r1", enabled: true }],
+    ]);
 
     expect(await setRuleEnabled("u1", "rB", false)).toEqual({
       status: "error",
       code: "not_found",
     });
     expect(fake.rules[1]!.enabled).toBe(true);
+    expect(fake.auditEvents).toHaveLength(2); // none for the rejected call
   });
 
   it("deletes the rule (and its executions) but never another community's", async () => {
@@ -373,6 +429,15 @@ describe("setRuleEnabled / deleteRule", () => {
     expect(fake.rules.map((r) => r.id)).toEqual(["rB"]);
     expect(fake.executions).toHaveLength(0);
     expect(await deleteRule("u1", "r1")).toMatchObject({ code: "not_found" });
+    expect(fake.auditEvents).toEqual([
+      expect.objectContaining({
+        communityId: "com_A",
+        action: "automation.rule.deleted",
+        entityType: "automation_rule",
+        entityId: "r1",
+        metadata: { name: "r1", enabled: true },
+      }),
+    ]);
   });
 
   it("reports a database failure safely", async () => {
@@ -382,6 +447,8 @@ describe("setRuleEnabled / deleteRule", () => {
       status: "error",
       code: "db_error",
     });
+    expect(fake.rules).toHaveLength(1);
+    expect(fake.auditEvents).toHaveLength(0);
   });
 });
 
@@ -396,6 +463,14 @@ describe("resolveExecution", () => {
       resolvedAt: NOW,
       resolvedById: "u1",
     });
+    expect(fake.auditEvents).toEqual([
+      expect.objectContaining({
+        action: "automation.execution.resolved",
+        entityType: "automation_execution",
+        entityId: "ex_1",
+        metadata: { choice: "sent", outcome: "marked_sent", ruleId: "r1" },
+      }),
+    ]);
   });
 
   it("'sent' also works for an older day", async () => {
@@ -415,6 +490,11 @@ describe("resolveExecution", () => {
       resolvedAt: NOW,
       resolvedById: "u1",
     });
+    expect(fake.auditEvents[0]!.metadata).toEqual({
+      choice: "retry",
+      outcome: "retry_allowed",
+      ruleId: "r1",
+    });
   });
 
   it("'retry' for a past day only records the decision", async () => {
@@ -428,6 +508,9 @@ describe("resolveExecution", () => {
       resolvedAt: NOW,
       resolvedById: "u1",
     });
+    expect(fake.auditEvents[0]!.metadata).toMatchObject({
+      outcome: "reviewed_only",
+    });
   });
 
   it("'retry' is refused once the attempts are used up", async () => {
@@ -437,6 +520,7 @@ describe("resolveExecution", () => {
       code: "cannot_retry",
     });
     expect(fake.executions[0]!.status).toBe("UNCERTAIN");
+    expect(fake.auditEvents).toHaveLength(0);
   });
 
   it("decides only once", async () => {
@@ -447,6 +531,7 @@ describe("resolveExecution", () => {
       code: "already_resolved",
     });
     expect(fake.executions[0]!.status).toBe("SUCCEEDED");
+    expect(fake.auditEvents).toHaveLength(1);
   });
 
   it("only UNCERTAIN executions can be resolved", async () => {
@@ -458,6 +543,7 @@ describe("resolveExecution", () => {
       });
       expect(fake.executions[0]!.status).toBe(status);
     }
+    expect(fake.auditEvents).toHaveLength(0);
   });
 
   it("another community's execution is not found", async () => {
@@ -467,5 +553,6 @@ describe("resolveExecution", () => {
       code: "not_found",
     });
     expect(fake.executions[0]!.status).toBe("UNCERTAIN");
+    expect(fake.auditEvents).toHaveLength(0);
   });
 });

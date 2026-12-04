@@ -213,7 +213,11 @@ describe("/automations: content", () => {
     await renderList();
     const perms = screen.getByRole("region", { name: "Bot permissions" });
     expect(perms).toHaveTextContent(/View Channels and Send Messages/);
-    expect(perms).toHaveTextContent(/does not have Send Messages yet/);
+    expect(perms).toHaveTextContent(/Moderate Members/);
+    expect(perms).toHaveTextContent(
+      /does not have Send Messages or Moderate Members yet/,
+    );
+    expect(perms).toHaveTextContent(/sit above/);
     expect(perms).toHaveTextContent(/re-authorize/);
     expect(perms).toHaveTextContent(/Server Settings/);
     expect(perms).toHaveTextContent(/overrides/);
@@ -221,7 +225,7 @@ describe("/automations: content", () => {
       within(perms).getByRole("link", { name: /Re-authorize the bot/ }),
     ).toHaveAttribute(
       "href",
-      `https://discord.com/oauth2/authorize?client_id=123456789012345678&scope=bot&permissions=3072&guild_id=${GUILD}&disable_guild_select=true`,
+      `https://discord.com/oauth2/authorize?client_id=123456789012345678&scope=bot&permissions=1099511630848&guild_id=${GUILD}&disable_guild_select=true`,
     );
     // Only QUIET is a sendable channel the bot cannot post in (GONE is deleted).
     expect(perms).toHaveTextContent("The bot cannot post in 1 channel");

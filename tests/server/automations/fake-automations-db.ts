@@ -12,6 +12,7 @@ export interface FakeAutomationsDb {
   rules: Row[];
   channels: Row[];
   executions: Row[];
+  auditEvents: Row[];
   /** Makes the next write fail like a database outage. */
   failNext(): void;
 }
@@ -35,6 +36,7 @@ export function createFakeAutomationsDb(): FakeAutomationsDb {
   const rules: Row[] = [];
   const channels: Row[] = [];
   const executions: Row[] = [];
+  const auditEvents: Row[] = [];
   let seq = 0;
   let fail = false;
   const guard = () => {
@@ -54,11 +56,38 @@ export function createFakeAutomationsDb(): FakeAutomationsDb {
   };
 
   const db = {
+    // Rolls every table back when the callback throws, like a real transaction.
+    $transaction: async <T>(fn: (tx: unknown) => Promise<T>): Promise<T> => {
+      const tables = [rules, executions, auditEvents];
+      const saved = tables.map((t) => t.map((row) => ({ ...row })));
+      try {
+        return await fn(db);
+      } catch (error) {
+        tables.forEach((t, i) => t.splice(0, t.length, ...saved[i]!));
+        throw error;
+      }
+    },
+    user: {
+      findUniqueOrThrow: async ({ where }: { where: { id: string } }) => ({
+        discordId: `discord_${where.id}`,
+        username: where.id,
+        displayName: null,
+      }),
+    },
+    auditEvent: {
+      create: async ({ data }: { data: Row }) => {
+        guard();
+        auditEvents.push({ id: `aud_${++seq}`, ...data });
+        return { id: `aud_${seq}` };
+      },
+    },
     discordChannel: {
       findMany: async ({ where }: { where: Where }) =>
         channels.filter((c) => matches(c, where)),
     },
     automationRule: {
+      findFirst: async ({ where }: { where: Where }) =>
+        rules.find((r) => matches(r, where)) ?? null,
       count: async ({ where }: { where: Where }) =>
         rules.filter((r) => matches(r, where)).length,
       create: async ({ data }: { data: Row }) => {
@@ -106,6 +135,7 @@ export function createFakeAutomationsDb(): FakeAutomationsDb {
     rules,
     channels,
     executions,
+    auditEvents,
     failNext: () => {
       fail = true;
     },

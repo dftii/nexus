@@ -73,6 +73,11 @@ export function BotInstallPanel({
                 never mentions anyone.
               </li>
               <li>
+                Moderate Members, only used when an owner or administrator
+                requests a timeout. Its role must sit above the members it times
+                out.
+              </li>
+              <li>
                 It does not ask to manage anything or be an administrator.
               </li>
             </ul>

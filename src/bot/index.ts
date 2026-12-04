@@ -18,6 +18,7 @@ import {
   createChannelAccess,
   createDiscordSender,
 } from "./handlers/automation-discord";
+import { createModerationDiscord } from "./handlers/moderation-discord";
 import {
   createChannelDirectory,
   registerChannelHandlers,
@@ -30,6 +31,8 @@ import { createAllowlist } from "./services/allowlist";
 import { createAnalyticsMaintenance } from "./services/analytics-maintenance";
 import { createAutomationEvaluator } from "./services/automation-evaluator";
 import { createPrismaAutomationRepository } from "./services/automation-repository";
+import { createModerationExecutor } from "./services/moderation-executor";
+import { createPrismaModerationRepository } from "./services/moderation-repository";
 import {
   createChannelSync,
   createPrismaChannelRepository,
@@ -45,6 +48,7 @@ import { createRetentionService } from "./services/retention";
 const SHUTDOWN_FLUSH_TIMEOUT_MS = 5_000;
 const SHUTDOWN_ANALYTICS_TIMEOUT_MS = 10_000;
 const SHUTDOWN_AUTOMATIONS_TIMEOUT_MS = 10_000;
+const SHUTDOWN_MODERATION_TIMEOUT_MS = 10_000;
 
 async function main(): Promise<number> {
   const logger = createLogger();
@@ -121,6 +125,12 @@ async function main(): Promise<number> {
         .map(([guildId, c]) => ({ communityId: c.communityId, guildId })),
     logger,
   });
+  const moderation = createModerationExecutor({
+    repository: createPrismaModerationRepository(prisma),
+    discord: createModerationDiscord(client),
+    allowlist,
+    logger,
+  });
   const heartbeat = createHeartbeat({
     repository,
     cache,
@@ -141,6 +151,9 @@ async function main(): Promise<number> {
       analytics.start();
       // Catch-up evaluation right away, then every minute.
       automations.start();
+      // Moderation requests queued by the web app, every 5 seconds. Fails
+      // closed like everything else: without an allowlist it never starts.
+      if (allowlist.enabled) moderation.start();
     },
   });
   registerGuildHandlers(client, installation);
@@ -162,6 +175,8 @@ async function main(): Promise<number> {
     await analytics.stop(SHUTDOWN_ANALYTICS_TIMEOUT_MS);
     // A send in flight must finish (and be recorded) before the client goes.
     await automations.stop(SHUTDOWN_AUTOMATIONS_TIMEOUT_MS);
+    // Same for a timeout write: record its outcome before the client goes.
+    await moderation.stop(SHUTDOWN_MODERATION_TIMEOUT_MS);
     try {
       const { remaining } = await ingestion.stop(SHUTDOWN_FLUSH_TIMEOUT_MS);
       if (remaining > 0) logger.warn("shutdown_unflushed", { remaining });

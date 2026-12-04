@@ -199,6 +199,15 @@ describe.skipIf(!hasTestDatabase)("automations web side (PostgreSQL)", () => {
         actionType: "SEND_CHANNEL_MESSAGE",
         actionConfig: { channelId: GENERAL, content: "We hit 100 messages!" },
       });
+      const events = await db.auditEvent.findMany();
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({
+        communityId: A,
+        actorUserId: U1,
+        action: "automation.rule.created",
+        entityId: rows[0]!.id,
+      });
+      expect(JSON.stringify(events[0]!.metadata)).not.toContain("We hit 100");
     });
 
     it("rejects unknown, deleted, foreign and non-sendable channels", async () => {
@@ -250,6 +259,8 @@ describe.skipIf(!hasTestDatabase)("automations web side (PostgreSQL)", () => {
       const failed = x.status === "error" ? x : y;
       expect(failed).toMatchObject({ code: "duplicate_name" });
       expect(await db.automationRule.count()).toBe(1);
+      // The loser's audit event rolled back with its rule.
+      expect(await db.auditEvent.count()).toBe(1);
 
       // The same name is fine in another community.
       viewAs(B, "OWNER");
@@ -362,6 +373,13 @@ describe.skipIf(!hasTestDatabase)("automations web side (PostgreSQL)", () => {
       expect(await db.automationRule.count()).toBe(1);
       const left = await db.automationExecution.findMany();
       expect(left.map((e) => e.ruleId)).toEqual([theirs.id]);
+      const events = await db.auditEvent.findMany({
+        orderBy: { createdAt: "asc" },
+      });
+      expect(events.map((e) => [e.action, e.entityId, e.communityId])).toEqual([
+        ["automation.rule.disabled", mine.id, A],
+        ["automation.rule.deleted", mine.id, A],
+      ]);
     });
   });
 
@@ -379,6 +397,16 @@ describe.skipIf(!hasTestDatabase)("automations web side (PostgreSQL)", () => {
         resolvedAt: NOW,
         resolvedById: U1,
       });
+      expect(await db.auditEvent.findMany()).toEqual([
+        expect.objectContaining({
+          communityId: A,
+          actorUserId: U1,
+          action: "automation.execution.resolved",
+          entityType: "automation_execution",
+          entityId: ex.id,
+          metadata: { choice: "sent", outcome: "marked_sent", ruleId: rule.id },
+        }),
+      ]);
     });
 
     it("'retry' -> FAILED retryable on the same day, only reviewed on a past day", async () => {
@@ -422,6 +450,7 @@ describe.skipIf(!hasTestDatabase)("automations web side (PostgreSQL)", () => {
         resolveExecution(U1, ex.id, "retry", NOW),
       ]);
       expect(results.filter((r) => r.status === "ok")).toHaveLength(1);
+      expect(await db.auditEvent.count()).toBe(1);
     });
 
     it("never touches another community's execution or a non-UNCERTAIN one", async () => {
