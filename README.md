@@ -1,10 +1,11 @@
 # NEXUS
 
 NEXUS is a community management and analytics platform for Discord servers:
-insights about growth and engagement, automations, and moderation tooling in
-one dashboard.
+insights about growth and engagement, automations, XP and leaderboards, and
+moderation tooling in one dashboard.
 
-> **Status: Phase 5 - Automations MVP (implemented, live check pending).** You
+> **Status: Phase 6 - Engagement: XP and leaderboards (implemented, live check
+> pending).** You
 > can sign in with Discord, select a server you manage, invite the NEXUS bot to
 > it and run the bot as a second process. The Overview shows the bot status (not
 > installed / offline / online) and **real** message metrics, and `/analytics`
@@ -12,14 +13,18 @@ one dashboard.
 > heatmap for 7, 30 or 90 days. New in Phase 5: `/automations` lets an owner or
 > administrator create rules of the form "when the recorded messages of the UTC
 > day reach N, post this fixed text in this channel", and the bot evaluates them
-> every minute. Everything is built only from message metadata the bot stores;
-> message text is never read. The public **demo** at `/demo` is the only
+> every minute. New in Phase 6: an owner or administrator can turn on **XP**, and
+> `/leaderboard` ranks members by XP and level (all time, last 7 and last 30
+> days). Everything is built only from message metadata the bot stores (plus the
+> author's Discord username, kept only for the leaderboard); message text is never
+> read. The public **demo** at `/demo` is the only
 > dashboard with generated sample data and says so. See
 > [docs/PROJECT_PLAN.md](docs/PROJECT_PLAN.md) and
 > [docs/PROGRESS.md](docs/PROGRESS.md) for exactly what has and has not been
-> verified: agents never start the live bot, so the automations (a real post in a
-> real server) and the Phase 4 aggregation against a real server still need the
-> manual checks in the [bot README](src/bot/README.md#automations-phase-5).
+> verified: agents never start the live bot, so XP (a real award in a real
+> server), the automations (a real post) and the Phase 4 aggregation against a
+> real server still need the manual checks in the
+> [bot README](src/bot/README.md#xp-and-leaderboards-phase-6).
 
 ## Stack
 
@@ -146,7 +151,8 @@ two permissions, View Channels and Send Messages (only used by automations), and
 the server pre-selected. The page then shows
 the real state: _not installed_, _installed · offline_ or _online_ (a heartbeat
 within the last 3 minutes), plus message counts and recent activity. The bot
-stores only message id, channel id, author id and timestamp; see
+stores only message id, channel id, author id and timestamp per message (plus the
+author's username in the XP tables when a community turns XP on); see
 [src/bot/README.md](src/bot/README.md) for exactly what is and is not collected,
 troubleshooting and the manual test plan.
 
@@ -223,16 +229,61 @@ fails with `MISSING_PERMISSIONS` and the history says so. Decisions: ADR-039 to
 ADR-044 in [docs/DECISIONS.md](docs/DECISIONS.md#adr-039); bot details and the
 manual test plan in [src/bot/README.md](src/bot/README.md#automations-phase-5).
 
+## XP and leaderboards
+
+Phase 6 lets a community reward activity. **XP is off by default.** An owner or
+administrator turns it on in the settings form at the bottom of `/leaderboard` and
+chooses three numbers:
+
+| Setting        | Range        | Default | Meaning                                                        |
+| -------------- | ------------ | ------- | -------------------------------------------------------------- |
+| XP per message | 1 to 100     | 10      | XP for each message that earns.                                |
+| Cooldown       | 10 to 3600 s | 60      | Minimum time between two awards to the same member.            |
+| Daily XP cap   | 100 to 5000  | 500     | Most XP a member can earn per UTC day (the last award clamps). |
+
+**What earns XP.** A message that the bot stores (the same recorded messages as
+everywhere else: no bots, webhooks, system messages or DMs) earns XP if XP was on
+when it was sent (turning XP on never grants XP for older messages), the member's
+last award was at least the cooldown earlier (measured between message times, not
+processing times; a message inside the cooldown earns nothing), and the member is
+below the daily cap for that UTC day. A message delivered twice earns once. If
+XP is switched off, nothing is earned; what members have is kept, and switching it
+on again starts a new cutoff.
+
+**Levels.** Total XP is stored and the level is derived: level N needs
+100 x (N - 1)^2 total XP (level 2 at 100, level 3 at 400, level 4 at 900). Each
+row shows the level, the XP to the next one and a progress bar.
+
+**`/leaderboard`** is visible to every member of the selected server and shows
+**All time**, **Last 7 days** and **Last 30 days**. The two periods add up the
+daily XP of the last 7 or 30 UTC days, today included. Ties are ordered by Discord
+id. 25 members per page, up to page 100. Only owners and administrators see the
+settings form. Role rewards for levels and public leaderboards are not built.
+
+**Privacy.** XP never reads message text. It stores totals per member and per day
+(no list of which messages earned XP) and the member's Discord **username**, taken
+from the message author, only to show names on the leaderboard (it is not in
+`message_events` and not in logs). No avatars, display names or other profile data
+are collected, and the bot's intents and permissions are unchanged.
+
+XP is awarded by the bot in the same database transaction that stores the
+messages, so a failed write never leaves XP without its message (or the reverse).
+Decisions: ADR-045 to ADR-047 in [docs/DECISIONS.md](docs/DECISIONS.md#adr-045);
+bot details and the manual test plan in
+[src/bot/README.md](src/bot/README.md#xp-and-leaderboards-phase-6).
+
 ## Database
 
 PostgreSQL runs through `docker-compose.yml` (`postgres:17-alpine`, named
 volume, healthcheck). Models: `User`, `Account` and `Session` (Auth.js),
 `Community` and `CommunityMembership`, `MessageEvent` (bot activity), the
 Phase 4 tables `CommunityDailyActivity`, `ChannelDailyActivity` and
-`DiscordChannel`, and the Phase 5 tables `AutomationRule` and
-`AutomationExecution`; see [docs/DECISIONS.md](docs/DECISIONS.md#adr-018),
-[ADR-032](docs/DECISIONS.md#adr-032) and [ADR-039](docs/DECISIONS.md#adr-039) for
-the schema decisions.
+`DiscordChannel`, the Phase 5 tables `AutomationRule` and
+`AutomationExecution`, and the Phase 6 tables `CommunityEngagementSettings`,
+`CommunityMemberExperience` and `CommunityMemberDailyExperience`; see
+[docs/DECISIONS.md](docs/DECISIONS.md#adr-018),
+[ADR-032](docs/DECISIONS.md#adr-032), [ADR-039](docs/DECISIONS.md#adr-039) and
+[ADR-045](docs/DECISIONS.md#adr-045) for the schema decisions.
 
 ```bash
 npm run db:up                 # start PostgreSQL
@@ -240,25 +291,26 @@ npm run db:deploy             # apply committed migrations (safe: never resets)
 npx prisma migrate status     # "Database schema is up to date!" when in sync
 ```
 
-There are five migrations: `20261028000000_init`, `20261028120000_auth`,
-`20261029000000_bot_activity`, `20261030000000_analytics` and
-`20261031000000_automations` (all additive). Use `db:deploy` to apply them. `db:migrate` (`prisma migrate dev`)
+There are six migrations: `20261028000000_init`, `20261028120000_auth`,
+`20261029000000_bot_activity`, `20261030000000_analytics`,
+`20261031000000_automations` and `20261204000000_engagement` (all additive). Use `db:deploy` to apply them. `db:migrate` (`prisma migrate dev`)
 is for creating a new migration while developing and may offer to reset a
 database that has drifted: read its prompt before answering.
 
 ## Routes
 
-| Route                                        | Access    | What it is                                                                             |
-| -------------------------------------------- | --------- | -------------------------------------------------------------------------------------- |
-| `/login`                                     | Public    | Sign in with Discord; explains the scopes; link to the demo.                           |
-| `/demo`                                      | Public    | The sample-data dashboard (labelled "Demo data").                                      |
-| `/api/health`, `/api/ready`, `/api/auth/*`   | Public    | Liveness, readiness, Auth.js endpoints.                                                |
-| `/`                                          | Signed in | Bot status and real activity of your selected server (or a redirect to `/onboarding`). |
-| `/onboarding`                                | Signed in | Pick the server to manage.                                                             |
-| `/analytics`                                 | Signed in | Real analytics of your selected server; `?range=7`, `30` or `90`.                      |
-| `/automations`                               | Signed in | Rules, editor and execution history; owners and administrators only.                   |
-| `/automations/new`, `/automations/[id]/edit` | Signed in | Create or edit a rule (same access).                                                   |
-| `/moderation`, `/leaderboard`, `/settings`   | Signed in | "Coming soon" pages naming the phase that delivers them.                               |
+| Route                                        | Access    | What it is                                                                                                                                                          |
+| -------------------------------------------- | --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/login`                                     | Public    | Sign in with Discord; explains the scopes; link to the demo.                                                                                                        |
+| `/demo`                                      | Public    | The sample-data dashboard (labelled "Demo data").                                                                                                                   |
+| `/api/health`, `/api/ready`, `/api/auth/*`   | Public    | Liveness, readiness, Auth.js endpoints.                                                                                                                             |
+| `/`                                          | Signed in | Bot status and real activity of your selected server (or a redirect to `/onboarding`).                                                                              |
+| `/onboarding`                                | Signed in | Pick the server to manage.                                                                                                                                          |
+| `/analytics`                                 | Signed in | Real analytics of your selected server; `?range=7`, `30` or `90`.                                                                                                   |
+| `/automations`                               | Signed in | Rules, editor and execution history; owners and administrators only.                                                                                                |
+| `/automations/new`, `/automations/[id]/edit` | Signed in | Create or edit a rule (same access).                                                                                                                                |
+| `/leaderboard`                               | Signed in | XP ranking of your selected server (`?period=lifetime`, `7d`, `30d`; `?page=`); everyone in the server can view it, owners and administrators edit the XP settings. |
+| `/moderation`, `/settings`                   | Signed in | "Coming soon" pages naming the phase that delivers them.                                                                                                            |
 
 Authorization is always checked on the server (`requireUser()` in each page and
 action); see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#authentication-and-authorization).
@@ -279,7 +331,8 @@ network. Component tests use jsdom and Testing Library; a test file opts in with
 Node).
 
 The SQL (aggregation, retention, the raw queries, channel upserts, the automation
-claim and state transitions and the rule/execution mutations) is also tested
+claim and state transitions, the rule/execution mutations, XP awarding and the
+leaderboard queries) is also tested
 against a real PostgreSQL. `npm run test:db` runs `tests/integration/*.int.test.ts`
 against a disposable database `nexus_test`, never the dev database (its name
 replaces the one in `DATABASE_URL`, or set `TEST_DATABASE_URL`). Create it once
@@ -376,7 +429,7 @@ authorization expired or was revoked. Use the button to sign in again.
 
 - The bot (`src/bot/`) records message metadata only. Joins, leaves, voice and
   reactions are not collected, so there is no member growth, churn or retention
-  cohort analytics; moderation and XP do not exist yet.
+  cohort analytics; moderation does not exist yet.
 - The live bot has not been started by any automated check: the Gateway
   connection, heartbeat, invite flow, daily aggregation and retention against a
   real server are pending a manual run (see the bot README and
@@ -389,6 +442,12 @@ authorization expired or was revoked. Use the button to sign in again.
   `UNCERTAIN` after 5 minutes and the Discord message id is lost.
 - Servers that installed the bot before Phase 5 must re-authorize it (or grant
   the role Send Messages) before automations can post.
+- XP **has never been awarded in a real Discord server**. Only messages the bot
+  records while XP is on count: no backfill, nothing earned while the bot is
+  offline, and a deleted message keeps its XP. A member's username updates only
+  the next time they earn XP. Daily XP rows are kept indefinitely (total XP and
+  daily rows survive the 30-day raw-event deletion). Role rewards and public
+  leaderboards are not built.
 - Analytics show recorded activity only: messages sent while the bot was
   installed and running. A zero day may mean the bot was offline.
 - Totals include everything stored for the community, including events from an
@@ -412,7 +471,7 @@ authorization expired or was revoked. Use the button to sign in again.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). In short: `src/app` (thin
 routes), `src/features/<name>` (feature modules), `src/components/{ui,layout,common}`,
-`src/lib`, `src/server/{db,auth,discord,communities,activity}`, `src/bot` (the
+`src/lib`, `src/server/{db,auth,discord,communities,activity,automations,engagement}`, `src/bot` (the
 bot process), `src/config`, `prisma/`, `tests/`.
 
 ## Documentation

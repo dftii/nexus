@@ -1059,3 +1059,164 @@ RETURNING id`; no row means another evaluator owns it. So there is at most
 - **Consequence:** the web never sends to Discord; it only edits rules and
   resolves uncertain executions. Real Discord behaviour is untested until the
   manual run recorded in [PROGRESS.md](PROGRESS.md) (Phase 5).
+
+<a id="adr-045"></a>
+
+## ADR-045: XP model: rules, levels, data and privacy
+
+- **Context:** Phase 6 gives members XP and levels from recorded activity. It must
+  be simple to explain, hard to farm, cheap to read, and must not store more about
+  people than the leaderboard needs.
+- **Decision:**
+  - **Settings per community** (`community_engagement_settings`, no row = XP off
+    with the defaults): `enabled` (default false), `xp_per_message` 1 to 100 (10),
+    `cooldown_seconds` 10 to 3600 (60), `daily_xp_cap` 100 to 5000 (500) and
+    `enabled_at`. The ranges live in `src/lib/engagement.ts` (Zod, shared by web
+    and bot) and are repeated as `CHECK` constraints in the migration, so a bad
+    value cannot reach the table by any path.
+  - **A message earns XP only if all of this holds:** it passed the usual
+    `classifyMessage` (no bot, webhook, system or DM message; allowlisted server;
+    existing community; not too old); its `message_events` row was inserted by
+    that same transaction (a duplicate delivery never earns XP); the settings row
+    is `enabled` and valid; `occurredAt >= enabledAt`; the cooldown has passed;
+    and the UTC day's cap is not reached.
+  - **No retroactive XP.** `enabled_at` is set to `now` when XP goes from off to
+    on and kept while it stays on (re-saving does not move it; switching it off
+    keeps the old value until the next off to on). Messages from before
+    `enabled_at` never count, even if delivered late or retried. An enabled row
+    with a null `enabled_at` is treated as invalid: no XP is awarded and the bot
+    logs `xp_settings_invalid` (community id only, once per batch), because
+    without a cutoff nothing can be proven non-retroactive. Settings that fail
+    the Zod ranges are treated the same way.
+  - **Cooldown** is measured from the `occurredAt` of the member's last _awarded_
+    message (`last_awarded_at`), not from when the bot processed it. The boundary
+    awards (`occurredAt - last_awarded_at >= cooldown`). A message that earns
+    nothing (cooldown, cap) does not move `last_awarded_at`. A message older than
+    `last_awarded_at` (out of order) earns nothing. Consequence: if two concurrent
+    batches commit in the reverse order of their messages, the earlier message can
+    lose its award; the system awards slightly less in that case, never more.
+  - **Daily cap:** the day is the UTC day of `occurredAt`. The award is
+    `min(xp_per_message, daily_xp_cap - xp already that day)`, so a member never
+    exceeds the cap, and a clamped award is smaller than `xp_per_message`; zero
+    or less earns nothing.
+  - **Levels are derived, never stored.** Total XP for level N is
+    `100 x (N - 1)^2` (level 1 at 0, level 2 at 100, level 3 at 400, ...).
+    `levelForXp` returns `level`, `totalXp`, `currentLevelXp`, `nextLevelXp`,
+    `xpIntoLevel`, `xpRemaining` and `progressPercent` (0 to 100, rounded down to
+    one decimal). The float square root is corrected with integer checks so
+    thresholds are exact; negative or non-finite input counts as 0 XP. Changing
+    the curve later needs no migration.
+  - **Tables:** `community_member_experience` (one row per member: `username`,
+    `total_xp`, `last_awarded_at`, composite primary key, index on
+    `(community_id, total_xp DESC, author_discord_id)`) and
+    `community_member_daily_experience` (one row per member and UTC `DATE`: `xp`,
+    `awards`; index on `(community_id, day)`). All three tables cascade when the
+    community is deleted. Rows are written only for members who earned XP.
+  - **Privacy:** the only new personal data is the Discord **username**, read from
+    `message.author.username` (never `globalName`, avatar, member or content). It
+    is kept in memory in the batch buffer and written only to
+    `community_member_experience.username` as a display snapshot. It is never
+    stored in `message_events` and never logged. There is no per-message XP
+    ledger: only totals and per-day sums, so XP cannot be traced back to messages.
+  - **Retention:** the XP tables do not depend on `message_events`. The 30-day
+    raw-event deletion (ADR-032 to ADR-034) does not touch them, so total XP and
+    the daily XP rows survive it. Daily XP rows are kept indefinitely (a known
+    limit; at most one small row per active member per day).
+- **Consequence:** the rules are explainable in a few lines and each is covered by
+  a pure test (`computeXpAwards`). Known limits: only messages the bot records
+  count; there is no backfill; while the bot is offline nothing is earned;
+  deleting a Discord message does not take back its XP (deletions are not
+  collected); the username updates only when the member next earns XP, so a
+  rename shows late; cooldown anchoring on `occurredAt` can award slightly less
+  under reverse-order concurrent commits.
+
+<a id="adr-046"></a>
+
+## ADR-046: XP is awarded in the same transaction as the message events
+
+- **Context:** the batch writer already guarantees at-least-once delivery with an
+  idempotent insert (ADR-027). XP must be awarded exactly once per stored message,
+  also with retries, duplicate deliveries and more than one bot process.
+- **Decision:** `insertMessageEvents` (`src/bot/services/repository.ts`) runs in
+  one `db.$transaction(..., { timeout: 15_000 })`:
+  1. `messageEvent.createManyAndReturn({ skipDuplicates: true, select })` with an
+     explicit field mapping, so only newly inserted rows come back and the
+     username can never reach `message_events`. If nothing was inserted, return 0.
+  2. One query loads the settings of the affected communities (`enabled = true`).
+     Each row is re-validated with `engagementSettingsSchema`; an invalid row, or
+     one with a null `enabledAt`, is skipped with the `xp_settings_invalid`
+     warning.
+  3. For each valid community, in **sorted id order**, take
+     `pg_advisory_xact_lock(hashtext('nexus:xp:' || communityId))`. This
+     serializes batches (also from two bot processes) that award XP in the same
+     community; the sorted order prevents deadlocks between batches that touch
+     several communities. The lock is released with the transaction.
+  4. **After the lock**, load the members' `last_awarded_at` and the (member, day)
+     sums: one query each per community, no per-event queries. State read before
+     the lock could be stale.
+  5. `computeXpAwards` (`src/bot/services/xp.ts`, pure, no I/O) sorts the events
+     by `(occurredAt, discordMessageId)`, applies the rules of ADR-045 and returns
+     the awards. The repository then upserts the member row (`total_xp` and the
+     day rows with `increment`, username and `last_awarded_at` set).
+  6. Return the number of inserted events, so `BotRepository.insertMessageEvents`
+     keeps its `Promise<number>` contract and the batch writer is unchanged.
+- **Consequence:** any error rolls back the events **and** their XP; the batch
+  writer retries the whole batch later, the events are new again, and XP is
+  awarded exactly once. A duplicate batch awards nothing the second time. The
+  integration suite (`tests/integration/xp.int.test.ts`) checks this against
+  PostgreSQL: duplicates, concurrent identical and overlapping batches, rollback
+  and retry, the daily cap across batches, tenant isolation. The cost is one
+  longer transaction per batch (at most 100 messages) and, per community, a short
+  serialization of XP writes. Per-member upserts are accepted at that batch size.
+  `createPrismaBotRepository(db, logger)` now takes the logger for the warning.
+
+<a id="adr-047"></a>
+
+## ADR-047: Leaderboard read side, access and settings
+
+- **Decision:**
+  - **Access:** `requireUser()` in the page and the action; the community only
+    from `getActiveCommunity(userId)` (through `loadActivity`), never from the URL
+    or the form. **Every member** of the community can view `/leaderboard`; only
+    `OWNER` and `ADMIN` see and may use the settings form
+    (`canManageEngagement`, the same rule as automations). With the bot not
+    installed the page reuses the install panel; an offline bot shows the status
+    panel. There is no public leaderboard.
+  - **Query string:** only `?period=lifetime|7d|30d` and `?page=N`, parsed by
+    `parseLeaderboardParams` (`src/lib/leaderboard-params.ts`). Anything invalid
+    falls back to `lifetime` and page 1; the page size is 25 and the deepest page
+    is 100 (2 500 members).
+  - **Windows and order:** `lifetime` reads `community_member_experience` ordered
+    by `total_xp DESC, author_discord_id ASC` (one indexed query). `7d` and `30d`
+    are the sum of `community_member_daily_experience.xp` for the UTC days from
+    `startOfUtcDay(now) - (days - 1)` through today, so **today is included**
+    (7d = today and the 6 days before). One grouped query orders by
+    `sum(xp) DESC, author_discord_id ASC`, then one query fetches the usernames
+    and total XP of exactly the members on the page. No N+1. Ties always break by
+    Discord id, so pages never overlap or skip. Each query asks for one extra row
+    to know whether a next page exists, without a count query.
+  - **Rows** show rank, username, level, total XP, a progress bar to the next
+    level (a `progressbar` with an accessible name and value text; the numbers are
+    also in text) and, for 7d and 30d, the XP of the period. Levels come from
+    `levelForXp(totalXp)`.
+  - **States:** XP off (a notice; admins are told to use the settings), bot not
+    installed, bot offline, no one has XP yet, a page past the end, loading
+    skeleton, and the shared error state. Members who earned XP remain listed
+    while XP is off. The page explains that only messages recorded while XP is on
+    count and that nothing is retroactive.
+  - **Settings form** (admins): a toggle plus the three numbers, submitted with
+    `useActionState` to a server action that sends only those four fields to
+    `saveEngagementSettings`, which validates again with
+    `engagementSettingsSchema`, checks the role and writes the session
+    community's row. `enabledAt` follows ADR-045.
+  - Shortcut: `saveEngagementSettings` reads the previous row and then upserts. Two
+    simultaneous saves could, at worst, move `enabledAt` later, which only means
+    less XP, never more. Upgrade to a locked transaction if it ever matters.
+  - Navigation: `/leaderboard` is `available` (Phase 6); `/moderation` moves to
+    Phase 7. A role reward when a member reaches a level is listed as not built.
+  - Deferred on purpose: role rewards, public leaderboards, and pruning old daily
+    XP rows.
+- **Consequence:** the page is a small, bounded set of indexed queries per
+  request. Real behaviour is untested until the manual run recorded in
+  [PROGRESS.md](PROGRESS.md) (Phase 6). Stored Discord OAuth tokens are still not
+  encrypted at rest (unchanged).

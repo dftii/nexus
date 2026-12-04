@@ -74,7 +74,7 @@ export const navigation: readonly NavItem[] = [
     href: "/moderation",
     icon: ShieldCheck,
     status: "soon",
-    phase: 6,
+    phase: 7,
     description: "Moderation actions and an audit trail in one place.",
     planned: [
       "Warn, timeout, kick and ban from NEXUS",
@@ -86,14 +86,11 @@ export const navigation: readonly NavItem[] = [
     label: "Leaderboard",
     href: "/leaderboard",
     icon: Trophy,
-    status: "soon",
-    phase: 7,
-    description: "XP, levels and rankings that reward activity.",
-    planned: [
-      "Per-member XP and levels from activity",
-      "Server leaderboards",
-      "Role rewards with cooldowns against abuse",
-    ],
+    status: "available",
+    phase: 6,
+    description:
+      "XP and levels earned from recorded messages, ranked all time, 7 and 30 days.",
+    planned: ["Role rewards when a member reaches a level (not built yet)"],
   },
   {
     label: "Settings",

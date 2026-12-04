@@ -13,7 +13,7 @@ import { createPrismaBotRepository } from "@/bot/services/repository";
 const T = new Date("2026-10-29T10:00:00.000Z");
 
 function fakePrisma() {
-  return {
+  const db = {
     community: {
       findMany: vi.fn(async () => [
         { id: "c1", discordGuildId: "g1", botConnectedAt: null },
@@ -21,11 +21,35 @@ function fakePrisma() {
       updateMany: vi.fn(async () => ({ count: 2 })),
     },
     messageEvent: {
-      createMany: vi.fn<(args: unknown) => Promise<{ count: number }>>(
-        async () => ({ count: 3 }),
+      createManyAndReturn: vi.fn<(args: unknown) => Promise<unknown[]>>(
+        async () => [
+          {
+            communityId: "c1",
+            discordMessageId: "m1",
+            authorDiscordId: "u1",
+            occurredAt: T,
+          },
+          {
+            communityId: "c1",
+            discordMessageId: "m2",
+            authorDiscordId: "u1",
+            occurredAt: T,
+          },
+          {
+            communityId: "c1",
+            discordMessageId: "m3",
+            authorDiscordId: "u1",
+            occurredAt: T,
+          },
+        ],
       ),
     },
+    communityEngagementSettings: { findMany: vi.fn(async () => []) },
+    $transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) =>
+      fn(db),
+    ),
   };
+  return db;
 }
 
 describe("createPrismaBotRepository", () => {
@@ -41,7 +65,7 @@ describe("createPrismaBotRepository", () => {
     });
   });
 
-  it("inserts with createMany + skipDuplicates and only the allowed columns", async () => {
+  it("inserts in a transaction with skipDuplicates and never writes the username", async () => {
     const db = fakePrisma();
     const repo = createPrismaBotRepository(db as never);
     const sneaky = {
@@ -50,11 +74,13 @@ describe("createPrismaBotRepository", () => {
       discordGuildId: "g1",
       discordChannelId: "ch1",
       authorDiscordId: "u1",
+      authorUsername: "alice",
       occurredAt: T,
       content: "must never be persisted",
     };
     await expect(repo.insertMessageEvents([sneaky])).resolves.toBe(3);
-    const arg = db.messageEvent.createMany.mock.calls[0]![0] as unknown as {
+    const arg = db.messageEvent.createManyAndReturn.mock
+      .calls[0]![0] as unknown as {
       data: Array<Record<string, unknown>>;
       skipDuplicates: boolean;
     };
@@ -112,7 +138,7 @@ describe("createPrismaBotRepository", () => {
     await repo.touch([], T);
     expect(db.community.findMany).not.toHaveBeenCalled();
     expect(db.community.updateMany).not.toHaveBeenCalled();
-    expect(db.messageEvent.createMany).not.toHaveBeenCalled();
+    expect(db.messageEvent.createManyAndReturn).not.toHaveBeenCalled();
   });
 });
 

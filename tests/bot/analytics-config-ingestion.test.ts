@@ -62,7 +62,7 @@ function message(overrides: Partial<MessageSource> = {}): MessageSource {
     createdTimestamp: Date.parse("2026-10-29T10:00:00.000Z"),
     webhookId: null,
     system: false,
-    author: { id: "600000000000000001", bot: false },
+    author: { id: "600000000000000001", bot: false, username: "alice" },
     ...overrides,
   };
 }

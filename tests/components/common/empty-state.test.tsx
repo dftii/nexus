@@ -55,7 +55,7 @@ describe("ComingSoon", () => {
     expect(
       screen.getByRole("heading", { name: /Moderation is not available/ }),
     ).toBeInTheDocument();
-    expect(screen.getByText(/Planned for Phase 6/)).toBeInTheDocument();
+    expect(screen.getByText(/Planned for Phase 7/)).toBeInTheDocument();
     expect(
       screen.getByRole("link", { name: /Back to Overview/ }),
     ).toHaveAttribute("href", "/");

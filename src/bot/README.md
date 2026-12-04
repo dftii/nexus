@@ -19,6 +19,9 @@ What it does, and nothing more:
    posts its fixed text in the chosen channel (see
    [Automations](#automations-phase-5)). This is the only thing the bot writes to
    Discord.
+6. When a community has turned XP on, awards XP for the messages it stores, in the
+   same database transaction as the message row (see
+   [XP and leaderboards](#xp-and-leaderboards-phase-6)).
 
 The web app reads those rows to show the bot status and the activity numbers on
 the Overview and `/analytics`. It never talks to the bot directly: the database is
@@ -41,7 +44,8 @@ handlers/            thin: map discord.js objects to ids and delegate
    v
 services/            no discord.js imports; talk to a narrow BotRepository
    |   allowlist       parse and apply DISCORD_GUILD_ALLOWLIST (fail closed)
-   |   message-events  classify a message, keep only 4 fields, count rejections
+   |   message-events  classify a message, keep only 4 fields (+ the author's
+   |                   username, for XP only), count rejections
    |   ingestion       classify + enqueue
    |   batch-writer    buffered, idempotent, retrying, bounded
    |   installation    reconcile on ready, connect / disconnect a community
@@ -53,7 +57,9 @@ services/            no discord.js imports; talk to a narrow BotRepository
    |   channel-sync    channel and thread names into discord_channels
    |   automation-evaluator   60-second rule evaluation, claim, send, record
    |   automation-repository  the SQL of the evaluator (claim, transitions)
-   |   repository      the only code that talks to Prisma
+   |   xp              pure XP awarding rules (computeXpAwards, no I/O)
+   |   repository      the only code that talks to Prisma (insertMessageEvents
+   |                   inserts the events and awards XP in one transaction)
    v
 PostgreSQL (shared Prisma core: src/server/db/prisma.ts)
    ^
@@ -268,6 +274,63 @@ the Discord message id is lost. The 25-rule cap per community is enforced
 count-then-create in the web app and may be overshot by one or two under a race.
 Only recorded messages count.
 
+## XP and leaderboards (Phase 6)
+
+No separate job: XP is awarded inside `insertMessageEvents`
+(`services/repository.ts`) while a batch is stored, with the pure rules in
+`services/xp.ts` (`computeXpAwards`). Decisions: ADR-045 to ADR-047. The web side
+(`/leaderboard`, the settings form) is described in the
+[main README](../../README.md#xp-and-leaderboards).
+
+**When a message earns XP.** All of these must hold:
+
+1. The message passed the usual checks (not a bot, webhook, system or DM message;
+   allowlisted server with a NEXUS community; not too old).
+2. Its `message_events` row was inserted by this very transaction. A duplicate
+   delivery (`skipped`) never earns XP.
+3. The community has a settings row with `enabled = true` and valid values
+   (XP per message 1-100, cooldown 10-3600 s, daily cap 100-5000). Default
+   without a row: XP off. An enabled row that is out of range, or has no
+   `enabled_at`, earns nothing and logs `xp_settings_invalid` (with the community
+   id only, once per batch).
+4. `occurredAt >= enabled_at`. `enabled_at` is set when an admin turns XP on from
+   off, so nothing is retroactive: older messages never count, even if they are
+   delivered or retried late.
+5. **Cooldown:** the member has no previous award, or `occurredAt` is at least
+   `cooldown_seconds` after the `occurredAt` of their last awarded message. A
+   message inside the cooldown, or older than the last award (out of order),
+   earns nothing and does not restart the cooldown. If two concurrent batches
+   commit in the reverse order of their messages, a message can therefore be
+   skipped as "out of order": the bot awards slightly less in that case, never
+   more.
+6. **Daily cap:** the UTC day of `occurredAt` has room left. The award is
+   `min(xp_per_message, daily_xp_cap - XP already earned that day)`, so a member
+   never exceeds the cap and the last award of a day may be smaller.
+
+**Levels.** Total XP is stored, the level is derived: level N needs
+`100 x (N - 1)^2` total XP (level 2 at 100, level 3 at 400, level 4 at 900).
+
+**Transaction.** One `$transaction` (timeout 15 s): insert the events with
+`createManyAndReturn` + `skipDuplicates`, load the enabled settings, then per valid
+community (sorted by id) take `pg_advisory_xact_lock(hashtext('nexus:xp:' ||
+communityId))`, read the members' state **after** the lock, compute and upsert
+`community_member_experience` and `community_member_daily_experience`. If anything
+fails, the events and the XP roll back together and the batch writer retries the
+whole batch, so XP is awarded once. `ingest_flush` still reports `stored` as the
+number of new `message_events` rows.
+
+**Privacy.** The author's `username` is read from the message (never `globalName`,
+avatar, member data or content) and written only to
+`community_member_experience.username`. It is not stored in `message_events` and
+not logged. There is no per-message XP record. The XP tables survive the raw-event
+retention (they do not depend on `message_events`); daily XP rows are kept
+indefinitely.
+
+**Known limits.** Live Discord is untested for XP. Only recorded messages count:
+nothing for periods when the bot was off or not installed, and no backfill.
+Deleted messages keep their XP (deletions are not collected). The username updates
+only when the member next earns XP. No role rewards.
+
 ## Intents and why
 
 Exactly two, in `client.ts`:
@@ -278,7 +341,8 @@ Exactly two, in `client.ts`:
 
 Not requested, on purpose: `MessageContent`, `GuildMembers`, `GuildPresences`
 (privileged intents, not needed; sending a message needs no intent, only the
-Send Messages permission). Without `MessageContent` Discord does not send
+Send Messages permission). Phase 6 changed neither the intents nor the invite
+permissions: the author's username arrives with the message event itself. Without `MessageContent` Discord does not send
 the text of ordinary messages to the bot at all, which backs the privacy rule
 below. The message cache is disabled: messages are processed as they arrive and
 never retained.
@@ -315,9 +379,19 @@ rule and UTC day with status, attempts, the trigger count, the target channel id
 the posted message id and an error code). Message content that users send is still
 never read or stored.
 
+Phase 6 adds three tables, none of them message content:
+`community_engagement_settings` (written by the web: XP on/off, XP per message,
+cooldown, daily cap, `enabled_at`), `community_member_experience` (written by the
+bot: per member `total_xp`, `last_awarded_at` and the Discord **username** as a
+display snapshot) and `community_member_daily_experience` (written by the bot: XP
+and award count per member and UTC day). Rows exist only for members who earned
+XP while XP was on. `message_events` itself still has no username.
+
 ## What is NOT collected
 
 - Message **content**, embeds, attachments, components, stickers.
+- Profile data beyond the author's Discord username (no display name, avatar or
+  member object), and the username only for communities with XP on.
 - Mentions, reactions, edits, deletions.
 - Member lists, roles, presences, voice activity.
 - **History before installation**: only messages created while the bot is
@@ -410,6 +484,7 @@ JSON lines on stdout, one object per line (`level`, `event`, fields):
 | `automation_rule_invalid`         | A rule's saved config fails validation; skipped, nothing sent (`ruleId`, `communityId`).  |
 | `automation_rule_failed`          | Evaluating one rule threw (usually the database); the others continue, retried next pass. |
 | `automation_stop_timeout`         | Shutdown gave up waiting for the pass in flight.                                          |
+| `xp_settings_invalid`             | A community's XP settings are out of range or lack `enabled_at`; no XP (`communityId`).   |
 | `shutdown_started` / `_complete`  | Graceful shutdown.                                                                        |
 
 Heartbeats are logged at `debug` level, which is below the default `info`, so a
@@ -563,3 +638,41 @@ bot is started by you, never by an agent.
 
 `UNCERTAIN` (timeouts, 5xx, a crash mid-send) cannot be provoked on demand; it is
 covered by the automated tests only.
+
+### XP and leaderboards (Phase 6)
+
+Same prerequisites, plus the bot installed in CAPTURAS and recording messages. Test
+only in CAPTURAS. You start the bot; an agent never does. You need an account that
+is OWNER or ADMIN of the CAPTURAS community in NEXUS.
+
+1. Apply the migration (`npm run db:deploy`, migration
+   `20261204000000_engagement`; on the machine where you already ran it, nothing to
+   do) and **restart both `npm run dev` and the bot** so they load the new Prisma
+   client. Expect the usual `bot_starting`, `gateway_ready`, `bot_connected`.
+2. Open `/leaderboard`. With no settings it says XP is off and the table is empty.
+   Send a message in CAPTURAS: `ingest_flush` shows `stored: 1`, but no XP is
+   awarded (XP is off).
+3. As owner or admin, turn XP on in the settings form and save (for example 10 XP,
+   60 s cooldown, 500 cap). The page says XP has counted since that time (UTC).
+4. Send one message. Within one batch (about 2 s, then the page auto-refresh) your
+   username appears with level 1 and 10 XP.
+5. Send a second message less than 60 s after the first. No XP is added (cooldown).
+   Wait 60 s or more and send another: +10 XP.
+6. Check `/leaderboard` for **All time**, **Last 7 days** and **Last 30 days**. The
+   last two show the XP of the period, and today's XP is included.
+7. Optionally lower the daily cap to 100 and keep sending messages every minute:
+   once 100 XP are reached that UTC day nothing more is added.
+8. Check the bot logs of the run: no message text, no usernames, only ids, counts
+   and error codes. An `xp_settings_invalid` line must not appear with normal
+   settings.
+9. Optionally inspect the tables (placeholders, use your own values):
+   `docker exec nexus-postgres psql -U <user> -d nexus -c "SELECT author_discord_id, username, total_xp, last_awarded_at FROM community_member_experience"`
+   and the same for `community_member_daily_experience` (`day`, `xp`, `awards`) and
+   `community_engagement_settings` (`enabled`, `enabled_at`). `message_events` must
+   have no username column.
+10. As a plain member (not owner or admin), if you have one available, `/leaderboard`
+    shows the table but no settings form.
+
+Not provokable by hand: a rolled-back batch and two bot processes at once (both
+covered by the integration tests). The 7- and 30-day windows move at 00:00 UTC; to
+see that, check the 7-day figure again after the next UTC midnight.

@@ -23,6 +23,7 @@ async function run() {
     "@/bot/services/logger",
     "@/bot/services/message-events",
     "@/bot/services/repository",
+    "@/bot/services/xp",
     "@/server/db/prisma",
     "@/lib/bot-status",
   ];

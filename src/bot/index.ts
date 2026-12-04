@@ -73,7 +73,7 @@ async function main(): Promise<number> {
   }
 
   const prisma = getPrismaClient();
-  const repository = createPrismaBotRepository(prisma);
+  const repository = createPrismaBotRepository(prisma, logger);
   const client = createBotClient();
   const directory = createGuildDirectory(client);
   const cache = createCommunityCache({ repository, allowlist, logger });

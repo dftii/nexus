@@ -10,8 +10,8 @@ src/
   app/            Routes only (thin). Pages, layouts, route handlers.
     (app)/        Route group with the app shell layout
       (protected)/  Signed-in pages: / (Overview), /analytics, /automations
-                    (+ new, [id]/edit), /onboarding, and the placeholder pages
-                    for sections that are not built
+                    (+ new, [id]/edit), /leaderboard, /onboarding, and the
+                    placeholder pages for sections that are not built
       demo/         Public demo dashboard (sample data)
     login/        Public sign-in page
     api/auth/     Auth.js route handlers
@@ -32,6 +32,8 @@ src/
                        the Overview and Analytics loaders. server-only.
   server/automations/  Rule and execution reads and writes for /automations:
                        access (OWNER/ADMIN), queries, mutations. server-only.
+  server/engagement/   XP settings and the leaderboard for /leaderboard:
+                       access (OWNER/ADMIN edit), queries, mutations. server-only.
   config/         Static app config (site name, nav, ...)
   generated/      Prisma client output. Gitignored; created by `prisma generate`.
   bot/            Discord bot process (own entrypoint, not part of Next.js)
@@ -66,6 +68,7 @@ Discord Gateway -> bot handlers -> bot services -> batch writer -> PostgreSQL
                                        \-> heartbeat / installation -> communities
                                        \-> aggregation / retention (every 15 min)
                                        \-> automation evaluator (every 60 s) -> Discord (channel.send)
+                                       \-> XP awarding (same transaction as the insert)
 ```
 
 Signed-in pages read the session, memberships and (onboarding only) Discord. The
@@ -255,10 +258,19 @@ bot automations (Phase 5, every 60 s, see "Automation engine")
   automation_rules + message_events (today) -> evaluator -> automation_executions
                                             -> Gateway client -> channel.send
   /automations (src/server/automations) edits rules, reads executions
+
+bot XP awarding (Phase 6, inside the batch insert, see "Engagement: XP and leaderboards")
+  batch writer -> insertMessageEvents (one transaction)
+                  message_events (new rows only) -> computeXpAwards
+                  -> community_member_experience / community_member_daily_experience
+  /leaderboard (src/server/engagement) reads both tables, admins edit
+  community_engagement_settings
 ```
 
 Metadata only: message id, guild id, channel id, author id and timestamp are
-stored; content, embeds, attachments and mentions are never read (ADR-027).
+stored in `message_events`; content, embeds, attachments and mentions are never
+read (ADR-027). Since Phase 6 the bot also reads the author's Discord
+`username`, which goes only to the XP member snapshot (ADR-045).
 
 ### Database boundary
 
@@ -438,6 +450,92 @@ Limits: only recorded messages count; `guild.members.me` must be cached under th
 `Guilds` intent (not yet verified live); role-update bursts re-sync once each; the
 25-rule race; and if the result cannot be recorded after a successful send, the
 execution becomes `UNCERTAIN` after 5 minutes and the message id is lost.
+
+### Engagement: XP and leaderboards
+
+Phase 6 (ADR-045 to ADR-047). The bot awards XP while it stores messages; the web
+reads the result and lets owners and administrators change the settings. The two
+processes still meet only in the database. XP is **derived from the same stream
+of recorded messages** and does not depend on `message_events` afterwards.
+
+| Table                               | Row                          | Holds                                                                                           |
+| ----------------------------------- | ---------------------------- | ----------------------------------------------------------------------------------------------- |
+| `community_engagement_settings`     | one per community (optional) | `enabled`, `xp_per_message`, `cooldown_seconds`, `daily_xp_cap`, `enabled_at`. No row = XP off. |
+| `community_member_experience`       | community + author id        | `username` snapshot, `total_xp`, `last_awarded_at`. Index for the lifetime ranking.             |
+| `community_member_daily_experience` | community + author + UTC day | `xp` and `awards` of that day (daily cap, 7/30-day rankings). Index on `(community_id, day)`.   |
+
+All three cascade with the community. `CHECK` constraints repeat the setting
+ranges (XP per message 1-100, cooldown 10-3600 s, daily cap 100-5000) and keep
+`total_xp`, `xp` and `awards` non-negative. The ranges, the defaults (off, 10, 60,
+500), the level curve and the leaderboard windows live in `src/lib/engagement.ts`;
+`src/lib/leaderboard-params.ts` parses `?period=` and `?page=`.
+
+| Module                                        | Responsibility                                                                                                                       |
+| --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| `lib/engagement.ts`                           | Zod settings schema, ranges, defaults, `xpForLevel`, `levelForXp`, periods and page size. Shared by web and bot; pure.               |
+| `bot/services/xp.ts`                          | `computeXpAwards`: the awarding rules as a pure function (no I/O).                                                                   |
+| `bot/services/repository.ts`                  | `insertMessageEvents`: one transaction that inserts the events and writes the XP (below).                                            |
+| `server/engagement/*`                         | `access.ts` (OWNER/ADMIN may edit), `queries.ts` (lifetime and period pages), `mutations.ts` (save settings), `context.ts` (loader). |
+| `features/leaderboard`, `app/.../leaderboard` | Page, period tabs, table with level and progress bar, settings form, loading skeleton.                                               |
+
+**Awarding rules** (all must hold for one message): it was stored by this
+transaction (a duplicate never earns XP); the community has an enabled settings
+row that passes `engagementSettingsSchema` and has an `enabled_at`; the message's
+`occurredAt` is at or after `enabled_at`; the member's cooldown has passed; the
+UTC day's cap leaves room. An enabled row without `enabled_at`, or with values
+outside the ranges, earns nothing and logs `xp_settings_invalid` (community id
+only). The cooldown counts from the `occurredAt` of the member's last _awarded_
+message: a message exactly `cooldown_seconds` later earns, a message inside the
+cooldown or older than the last award earns nothing and does not move it. The
+award is `min(xp_per_message, daily_xp_cap - XP already earned that UTC day)`,
+using the UTC day of `occurredAt`. Events are processed sorted by
+`(occurredAt, message id)` per member.
+
+**Transaction.** `insertMessageEvents` runs one `$transaction` (timeout 15 s):
+`createManyAndReturn` with `skipDuplicates` (explicit field mapping: the username
+is not a `message_events` column and cannot leak into it) -> load the enabled
+settings of the affected communities -> for each valid community, in sorted id
+order, `pg_advisory_xact_lock(hashtext('nexus:xp:' || communityId))` -> load the
+members' `last_awarded_at` and the (member, day) XP **after** the lock (one query
+each, no per-event queries) -> `computeXpAwards` -> upserts (`increment` on
+`total_xp`, `xp`, `awards`). It returns the number of inserted events, so the
+batch writer is unchanged. Any failure rolls back the events and their XP
+together; the batch writer retries the batch, the events are new again, and XP is
+awarded once. The lock serializes concurrent batches or processes per community;
+sorted order avoids deadlocks. Because the cooldown anchors on `occurredAt`, two
+concurrent batches that commit in the reverse order of their messages can award
+slightly less (the older message is then "out of order"), never more.
+
+**Read side.** `/leaderboard` takes the community only from `getActiveCommunity`
+(through `loadActivity`, so the bot status and install panel are reused); `period`
+and `page` come from the URL and fall back to `lifetime` and 1. Lifetime reads
+`community_member_experience` ordered by `total_xp DESC, author_discord_id ASC`.
+7 and 30 days group `community_member_daily_experience` by member over the UTC
+days from today minus (days - 1) through today (so today counts), ordered by the
+sum `DESC` and the id `ASC`, followed by one query for the usernames and totals of
+the members on the page. 25 rows per page, at most page 100, one extra row to
+detect the next page, no N+1. Levels are computed from `total_xp` on read
+(`levelForXp`: level, XP into the level, XP remaining, `progressPercent`);
+nothing derived is stored. Everyone in the community may view; only OWNER and
+ADMIN see the settings form, whose server action revalidates with the same schema
+and sets `enabled_at = now` only on a false -> true change (kept while on, kept
+when switched off).
+
+**Privacy and retention.** The only new personal field is the Discord `username`
+(`message.author.username`; never `globalName`, avatar, member data or content),
+kept in the batch buffer and written only to `community_member_experience`. It is
+never written to `message_events` and never logged. There is no per-message XP
+ledger. The XP tables do not read or reference `message_events`, so the 30-day raw
+deletion (ADR-034) leaves total XP and daily XP rows intact; daily XP rows are
+kept indefinitely (known limit, one small row per active member per day). The
+intents (`Guilds`, `GuildMessages`) and the invite permissions (`3072`) did not
+change.
+
+Limits: only messages the bot records count (no backfill, nothing while the bot is
+offline); a deleted Discord message keeps its XP; the username refreshes only the
+next time the member earns XP; `saveEngagementSettings` reads then writes (a race
+can only move `enabled_at` later); role rewards and public leaderboards are not
+built. Not verified live yet: see [PROGRESS.md](PROGRESS.md) (Phase 6).
 
 ### Invite link
 

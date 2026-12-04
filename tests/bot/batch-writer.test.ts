@@ -11,6 +11,7 @@ function record(n: number): MessageEventRecord {
     discordGuildId: "123456789012345678",
     discordChannelId: "700000000000000001",
     authorDiscordId: "600000000000000001",
+    authorUsername: "alice",
     occurredAt: new Date(1_800_000_000_000 + n),
   };
 }

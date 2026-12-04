@@ -78,7 +78,7 @@ model Community {
   createdAt                 DateTime  @default(now()) @map("created_at")
   updatedAt                 DateTime  @updatedAt @map("updated_at")
 
-  owner                User?                    @relation(fields: [ownerId], references: [id], onDelete: Restrict)
+  owner                User?                            @relation(fields: [ownerId], references: [id], onDelete: Restrict)
   memberships          CommunityMembership[]
   messageEvents        MessageEvent[]
   dailyActivity        CommunityDailyActivity[]
@@ -86,6 +86,9 @@ model Community {
   channels             DiscordChannel[]
   automationRules      AutomationRule[]
   automationExecutions AutomationExecution[]
+  engagementSettings   CommunityEngagementSettings?
+  memberExperience     CommunityMemberExperience[]
+  memberDailyXp        CommunityMemberDailyExperience[]
 
   @@index([ownerId])
   @@map("communities")
@@ -336,4 +339,59 @@ model AutomationExecution {
   @@index([communityId, createdAt])
   @@index([status])
   @@map("automation_executions")
+}
+
+/// Phase 6: XP settings of one community. No row = XP disabled with the
+/// defaults of src/lib/engagement.ts. Ranges are enforced by Zod on write, by
+/// the bot on read, and by CHECK constraints in the migration.
+model CommunityEngagementSettings {
+  communityId     String    @id @map("community_id")
+  enabled         Boolean   @default(false)
+  xpPerMessage    Int       @default(10) @map("xp_per_message")
+  cooldownSeconds Int       @default(60) @map("cooldown_seconds")
+  dailyXpCap      Int       @default(500) @map("daily_xp_cap")
+  /// Last time XP went from disabled to enabled. Messages that happened
+  /// before it never earn XP (no retroactive awarding).
+  enabledAt       DateTime? @map("enabled_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+
+  community Community @relation(fields: [communityId], references: [id], onDelete: Cascade)
+
+  @@map("community_engagement_settings")
+}
+
+/// Phase 6: lifetime XP of one Discord member in one community. The level is
+/// derived from `totalXp`, never stored. Survives raw-event retention.
+model CommunityMemberExperience {
+  communityId     String    @map("community_id")
+  authorDiscordId String    @map("author_discord_id")
+  /// Discord username from the latest message stored while XP was enabled (display only).
+  username        String
+  totalXp         Int       @default(0) @map("total_xp")
+  /// `occurredAt` of the last message that earned XP (drives the cooldown).
+  lastAwardedAt   DateTime? @map("last_awarded_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+
+  community Community @relation(fields: [communityId], references: [id], onDelete: Cascade)
+
+  @@id([communityId, authorDiscordId])
+  @@index([communityId, totalXp(sort: Desc), authorDiscordId])
+  @@map("community_member_experience")
+}
+
+/// Phase 6: XP earned by one member on one UTC day (daily cap and the 7/30-day
+/// leaderboards). Survives raw-event retention.
+model CommunityMemberDailyExperience {
+  communityId     String   @map("community_id")
+  authorDiscordId String   @map("author_discord_id")
+  /// UTC calendar date of the messages' `occurredAt`.
+  day             DateTime @db.Date
+  xp              Int      @default(0)
+  awards          Int      @default(0)
+
+  community Community @relation(fields: [communityId], references: [id], onDelete: Cascade)
+
+  @@id([communityId, authorDiscordId, day])
+  @@index([communityId, day])
+  @@map("community_member_daily_experience")
 }

@@ -1,6 +1,6 @@
 # Progress
 
-Last updated: 2026-10-31 (Phase 5: automation engine MVP, `/automations`).
+Last updated: 2026-12-04 (Phase 6: XP, levels and `/leaderboard`).
 
 Legend used below: **verified** = a real command or a real run observed the
 behaviour; **mocked** = covered by automated tests that replace Discord (and
@@ -373,6 +373,135 @@ the manual test plan in [src/bot/README.md](../src/bot/README.md#automations-pha
   rest is still deferred.
 - Periodic permission re-verification of memberships is still not done.
 
+## Phase 6
+
+Engagement: XP awarded by the bot inside the message-insert transaction, levels,
+and `/leaderboard` (all time, 7 and 30 days) with an admin settings form. Entries
+marked **PENDING** have not been run or recorded yet; they are filled in from real
+output, never assumed. **Nothing in this phase has been observed against live
+Discord**: agents never start the bot.
+
+### Verified (a real command or run observed it)
+
+| Item                                                                                                       | How                                                                                                                                                                                                            |
+| ---------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Migration `20261204000000_engagement` applies (additive); schema valid; client generates                   | 2026-12-04: applied to the dev DB and to the test databases (`nexus_test`, `nexus_test_web`); includes the three tables, their indexes and foreign keys and the hand-written `CHECK` constraints on the ranges |
+| Lint and typecheck pass                                                                                    | 2026-12-04: `npm run lint` and `npm run typecheck` clean                                                                                                                                                       |
+| `npm test` (unit and component tests; integration suites skipped)                                          | 2026-12-04: 730 passed, 117 skipped (the moderation placeholder test now expects Phase 7)                                                                                                                      |
+| Integration tests pass against a real PostgreSQL (`xp.int.test.ts`, `leaderboard-web.int.test.ts`, others) | 2026-12-04: `npm run test:db`, 8 files, 117 passed on `nexus_test` (all integration suites, Phases 4 to 6)                                                                                                     |
+| Production build passes                                                                                    | 2026-12-04: `npm run build` passes (`/leaderboard` is a dynamic route)                                                                                                                                         |
+
+### Mocked (automated tests with fakes)
+
+- Pure XP rules (`tests/bot/xp.test.ts`, `computeXpAwards`): XP per message and
+  totals per member; the cooldown, with the exact boundary awarding; the cooldown
+  carried across batches through the persisted `lastAwardedAt`; an event older than
+  `lastAwardedAt` (out of order) earning nothing; out-of-order input processed by
+  `occurredAt` then message id; the daily cap clamping the award and never being
+  exceeded, including XP already earned that day; the cap resetting at the UTC
+  midnight boundary; events before `enabledAt` ignored (inclusive at the
+  boundary); authors independent with their usernames refreshed; no events.
+- The settings gate in `insertMessageEvents` (fake database): awards with valid
+  enabled settings, nothing without an enabled row, an invalid row or an enabled
+  row without `enabledAt` giving no XP and the `xp_settings_invalid` warning.
+- Privacy tests updated honestly: the message source may expose only `id`, `bot`
+  and `username` on the author (a guarded proxy throws on `globalName`, avatar or
+  anything else), the DTO carries `authorUsername`, and the username is not part
+  of what is written to `message_events`.
+- `src/lib/engagement.ts` (`tests/lib/engagement.test.ts`): settings bounds and
+  coercion, defaults, `xpForLevel`, `levelForXp` at and around every threshold, the
+  progress fields, invalid input counting as 0 XP, very large totals.
+  `parseLeaderboardParams`: invalid or repeated `period` and `page` fall back to
+  defaults, page cap.
+- Web (`tests/server/engagement`, `tests/features/leaderboard`,
+  `tests/app/leaderboard-page.test.tsx`): `saveEngagementSettings` (OWNER and ADMIN
+  only, validation, `enabledAt` rules), the server action (only the four fields,
+  error messages), the settings form, the page states (XP off for members and for
+  admins, bot not installed or offline, empty, past the last page, error), the
+  table with level and progress bar, the sidebar and nav config (`/leaderboard` is
+  `available`, `/moderation` is Phase 7).
+
+Integration tests for the SQL itself (`tests/integration/`, PostgreSQL): XP, daily
+totals and the username snapshot; the daily cap across batches and its reset at UTC
+midnight; a duplicate batch awarding once; the same batch ingested concurrently
+and overlapping or distinct concurrent batches staying consistent (advisory lock);
+a failure rolling back the events and the XP together and the retry awarding once;
+XP surviving the raw-event retention deletion; the username refreshed on a later
+award; communities isolated and the username never written to `message_events`; a
+disabled community earning nothing; events before `enabledAt` earning nothing even
+when delivered late. For the leaderboard: empty with default settings; lifetime
+order and tie-break by `authorDiscordId`; the 7-day window including today and the
+6 days before and excluding day 7; the 30-day window; the window moving with the
+clock at UTC midnight; period ties; pagination without gaps or overlaps; exactly
+one full page having no next page; communities never mixed; each community's own
+settings; saving settings (first enable sets `enabledAt`, a re-save keeps it, off
+then on resets it, an ADMIN can save and only into the session's community,
+rejections, the exact bounds). They ran and passed on 2026-12-04 (see above).
+
+### Verified live against Discord (CAPTURAS, `npm run bot:start` started by the developer)
+
+All **PENDING**: agents never start the bot. The procedure is the manual test plan
+in [src/bot/README.md](../src/bot/README.md#xp-and-leaderboards-phase-6), CAPTURAS
+only.
+
+- PENDING: after the migration (`npm run db:deploy`, first on any other machine),
+  `npm run dev` and the bot restarted so they load the new Prisma client.
+- PENDING: with XP off (no settings), messages are stored and nobody earns XP;
+  `/leaderboard` says XP is off.
+- PENDING: as owner or administrator, XP enabled in the settings form; the page
+  shows the time it counts from.
+- PENDING: a message earns XP; the member appears with their username, level 1 and
+  the XP per message.
+- PENDING: a second message less than the cooldown (60 s) later earns nothing; one
+  after the cooldown earns.
+- PENDING: `/leaderboard` all time, last 7 days and last 30 days show the member;
+  the period figures include today.
+- PENDING (optional): with the daily cap lowered to 100, nothing is added once the
+  cap is reached that UTC day.
+- PENDING: a plain member (not owner or admin) sees the leaderboard without the
+  settings form.
+- PENDING (optional): `psql` on `community_engagement_settings` (`enabled`,
+  `enabled_at`), `community_member_experience` and
+  `community_member_daily_experience` shows the expected rows; `message_events` has
+  no username.
+- PENDING: the bot logs of the run contain no message text and no usernames.
+
+### Not verified
+
+- Everything under "Verified live" above.
+- XP with two bot processes at once (the advisory lock is tested with concurrent
+  transactions on one database, not with two real processes).
+- The first change of UTC day with real data: the 7- and 30-day windows moving and
+  the daily cap resetting are tested with an injected clock and with message times
+  on both sides of midnight, not by waiting for midnight.
+- `/leaderboard` at mobile width and with a screen reader (the progress bar has an
+  accessible name and value text, untested with assistive technology); no axe or
+  Lighthouse audit.
+- Behaviour and cost with a very large community (thousands of members with XP): no
+  volume or performance measurement.
+
+### Known gaps and follow-ups
+
+- Only messages the bot records count: no backfill, and nothing is earned while the
+  bot is offline or not installed.
+- Deleted Discord messages keep their XP (deletions are not collected).
+- The username snapshot refreshes only the next time the member earns XP, so a
+  renamed member keeps the old name until then.
+- Cooldown anchors on message time (`occurredAt`). Concurrent batches that commit in
+  the reverse order of their messages can award slightly less, never more.
+- An enabled community whose settings have no `enabledAt` (only possible by editing
+  the table by hand) earns nothing and logs `xp_settings_invalid` until an admin
+  saves the settings again.
+- `saveEngagementSettings` reads the previous row, then writes. Two simultaneous
+  saves can at worst move `enabledAt` later, which only means less XP.
+- Daily XP rows (one per active member per UTC day) are kept indefinitely: the
+  lifetime total survives raw-event retention, but the daily table has no pruning.
+- Deferred on purpose: role rewards for levels and public (signed-out)
+  leaderboards. Moderation moved to Phase 7.
+- Discord tokens are still stored in plain text in `accounts`; encrypting them at
+  rest is still deferred.
+- Periodic permission re-verification of memberships is still not done.
+
 ## Not implemented yet (by design)
 
-Joins / leaves / voice / reactions (and the member growth, churn and cohort analytics that need them), further automation triggers and actions beyond the Phase 5 MVP (member joined, keywords, inactivity, role assignment, templates, dry-run), moderation, XP. See [PROJECT_PLAN.md](PROJECT_PLAN.md).
+Joins / leaves / voice / reactions (and the member growth, churn and cohort analytics that need them), further automation triggers and actions beyond the Phase 5 MVP (member joined, keywords, inactivity, role assignment, templates, dry-run), moderation, role rewards and public leaderboards for XP. See [PROJECT_PLAN.md](PROJECT_PLAN.md).

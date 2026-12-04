@@ -14,6 +14,7 @@ import { createFakeBotRepository } from "../helpers/fake-bot-repo";
 const GUILD = "123456789012345678";
 const OTHER_GUILD = "999999999999999999";
 
+const ALLOWED_AUTHOR_KEYS = new Set(["id", "bot", "username"]);
 const ALLOWED_SOURCE_KEYS = new Set([
   "id",
   "guildId",
@@ -32,7 +33,7 @@ function message(overrides: Partial<MessageSource> = {}): MessageSource {
     createdTimestamp: Date.parse("2026-10-29T10:00:00.000Z"),
     webhookId: null,
     system: false,
-    author: { id: "600000000000000001", bot: false },
+    author: { id: "600000000000000001", bot: false, username: "alice" },
     ...overrides,
   };
 }
@@ -64,6 +65,25 @@ describe("extractMessageDto", () => {
       mentions: { users: [] },
       stickers: [],
       cleanContent: "secret",
+      // The author may expose only id, bot and username: no globalName, avatar.
+      author: new Proxy(
+        {
+          id: "600000000000000001",
+          bot: false,
+          username: "alice",
+          globalName: "Alice secret",
+          avatar: "secret-hash",
+          displayName: "secret",
+        },
+        {
+          get(target, prop, receiver) {
+            if (typeof prop === "string" && !ALLOWED_AUTHOR_KEYS.has(prop)) {
+              throw new Error(`forbidden read of author.${prop}`);
+            }
+            return Reflect.get(target, prop, receiver);
+          },
+        },
+      ),
     };
     const guarded = new Proxy(raw, {
       get(target, prop, receiver) {
@@ -78,6 +98,7 @@ describe("extractMessageDto", () => {
       [
         "authorId",
         "authorIsBot",
+        "authorUsername",
         "channelId",
         "createdTimestamp",
         "guildId",
@@ -86,6 +107,7 @@ describe("extractMessageDto", () => {
         "isWebhook",
       ].sort(),
     );
+    expect(dto.authorUsername).toBe("alice");
     expect(JSON.stringify(dto)).not.toContain("secret");
   });
 
@@ -112,6 +134,7 @@ describe("classifyMessage", () => {
     expect(Object.keys(result.record).sort()).toEqual(
       [
         "authorDiscordId",
+        "authorUsername",
         "communityId",
         "discordChannelId",
         "discordGuildId",
@@ -125,6 +148,7 @@ describe("classifyMessage", () => {
       discordGuildId: GUILD,
       discordChannelId: "700000000000000001",
       authorDiscordId: "600000000000000001",
+      authorUsername: "alice",
       occurredAt: new Date("2026-10-29T10:00:00.000Z"),
     });
   });
@@ -133,7 +157,7 @@ describe("classifyMessage", () => {
     ["dm", { guildId: null }],
     ["system", { system: true }],
     ["webhook", { webhookId: "123" }],
-    ["bot_author", { author: { id: "1", bot: true } }],
+    ["bot_author", { author: { id: "1", bot: true, username: "robot" } }],
     ["no_author", { author: null }],
     ["guild_not_allowed", { guildId: OTHER_GUILD }],
     ["invalid", { createdTimestamp: Number.NaN }],
@@ -202,7 +226,10 @@ describe("createIngestion", () => {
       ingestion.handle(message({ id: "800000000000000002" }));
       ingestion.handle(message({ id: "800000000000000003", guildId: null }));
       ingestion.handle(
-        message({ id: "800000000000000004", author: { id: "9", bot: true } }),
+        message({
+          id: "800000000000000004",
+          author: { id: "9", bot: true, username: "robot" },
+        }),
       );
       await vi.advanceTimersByTimeAsync(2_000);
       expect([...fake.events.keys()].sort()).toEqual([

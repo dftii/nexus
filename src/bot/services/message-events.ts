@@ -9,6 +9,9 @@ import type { MessageEventRecord } from "./repository";
  * message. It reads exactly the fields of `MessageSource` below and nothing
  * else. `content`, `embeds`, `attachments`, `components`, `mentions` and
  * `stickers` are never touched, so they can neither be stored nor logged.
+ * The author's `username` is the only profile field read: it is kept in memory
+ * and written only to the XP member snapshot (never to `message_events`, never
+ * logged).
  */
 
 /**
@@ -24,7 +27,11 @@ export interface MessageSource {
   readonly createdTimestamp: number;
   readonly webhookId: string | null;
   readonly system: boolean;
-  readonly author: { readonly id: string; readonly bot: boolean } | null;
+  readonly author: {
+    readonly id: string;
+    readonly bot: boolean;
+    readonly username: string;
+  } | null;
 }
 
 /** Plain, detached copy of the allowed fields. */
@@ -34,6 +41,7 @@ export interface MessageDto {
   channelId: string;
   authorId: string | null;
   authorIsBot: boolean;
+  authorUsername: string;
   createdTimestamp: number;
   isWebhook: boolean;
   isSystem: boolean;
@@ -47,6 +55,7 @@ export function extractMessageDto(message: MessageSource): MessageDto {
     channelId: message.channelId,
     authorId: author ? author.id : null,
     authorIsBot: author ? author.bot : false,
+    authorUsername: author ? author.username : "",
     createdTimestamp: message.createdTimestamp,
     isWebhook: message.webhookId != null,
     isSystem: message.system === true,
@@ -112,6 +121,7 @@ export function classifyMessage(
       discordGuildId: dto.guildId,
       discordChannelId: dto.channelId,
       authorDiscordId: dto.authorId,
+      authorUsername: dto.authorUsername,
       occurredAt,
     },
   };

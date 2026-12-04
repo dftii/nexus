@@ -95,15 +95,39 @@ and actions (assign role), message templates, dry-run mode, counting messages th
 were not recorded, encrypting stored Discord tokens, periodic permission
 re-verification.
 
-## Phase 6 - Moderation and audit logs
+## Phase 6 - Engagement: XP, levels and leaderboards (implemented, pending live check)
+
+Per-member XP earned from the messages NEXUS records, levels derived from total
+XP and a leaderboard. Settings are per community and off by default: XP per
+message (1 to 100, default 10), a cooldown between awards (10 to 3600 s, default 60) and a daily cap (100 to 5000 XP per UTC day, default 500). A message earns XP
+only if the bot stored it in that very transaction (duplicates never do), XP was
+on when it was sent (`enabledAt`: nothing is retroactive), the member's cooldown
+has passed and the UTC day's cap is not reached. Level N needs 100 x (N - 1)^2
+total XP. The awarding runs inside the transaction that inserts the message
+events, so the events and their XP are stored together or not at all. `/leaderboard`
+shows all time, last 7 days and last 30 days (UTC days, today included), 25
+members per page, with level and progress; every member of the community can see
+it and only owners and administrators change the settings. The bot additionally
+reads the author's Discord username (never message text) and keeps it only as a
+display snapshot in the XP table.
+
+Status: code, migration `20261204000000_engagement` and UI states are done, with
+mocked tests plus integration tests for a disposable PostgreSQL (`npm run
+test:db`). The live bot and a real XP award in CAPTURAS were **not** run by an
+agent; see [PROGRESS.md](PROGRESS.md). Phase 6 is closed once the manual test
+plan in `src/bot/README.md` (XP and leaderboard) passes.
+
+Out of Phase 6 on purpose: role rewards for levels, public (signed-out)
+leaderboards, XP for anything but recorded messages (voice, reactions, joins),
+backfilling XP from before XP was enabled, a per-message XP ledger, pruning old
+daily XP rows, encrypting stored Discord tokens, periodic permission
+re-verification.
+
+## Phase 7 - Moderation and audit logs
 
 Moderation actions (warn, timeout, kick, ban), case history, audit log of
 actions taken from NEXUS and by the bot, permission-gated by community role.
-
-## Phase 7 - XP and leaderboards
-
-Per-member XP from activity, levels, leaderboards, role rewards. Anti-abuse
-(cooldowns) and configuration per community.
+(Moved from Phase 6 when engagement was built first.)
 
 ## Phase 8 - Optional AI insights
 
